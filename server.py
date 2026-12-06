@@ -110,6 +110,17 @@ PAUSE_JS = r"""
 })();
 """
 
+# 재생/일시정지 전환 (결과로 바뀐 뒤 상태를 돌려줌)
+TOGGLE_JS = r"""
+(function () {
+  var p = nfPlayer();
+  if (p) { if (p.isPaused()) { p.play(); return "play"; } p.pause(); return "pause"; }
+  var v = nfVideo();
+  if (v) { if (v.paused) { v.play(); return "play"; } v.pause(); return "pause"; }
+  return "no_player";
+})();
+"""
+
 # 넷플릭스는 video.currentTime을 직접 바꾸면 오류가 나서 내부 API(ms 단위)로 이동
 BACK10_JS = r"""
 (function () {
@@ -189,14 +200,58 @@ def in_page(code):
 
 
 # 넷플릭스 내부 API가 필요한 것들은 페이지 안에서 실행
-PLAY_JS, PAUSE_JS, BACK10_JS, FWD10_JS, NEXT_JS, PREV_JS, EPISODES_JS = (
+PLAY_JS, PAUSE_JS, TOGGLE_JS, BACK10_JS, FWD10_JS, NEXT_JS, PREV_JS, EPISODES_JS = (
     in_page("(function(){" + HELPERS + "return " + js.strip().rstrip(";") + ";})()") for js in
-    (PLAY_JS, PAUSE_JS, BACK10_JS, FWD10_JS, NEXT_JS, PREV_JS, EPISODES_JS))
+    (PLAY_JS, PAUSE_JS, TOGGLE_JS, BACK10_JS, FWD10_JS, NEXT_JS, PREV_JS, EPISODES_JS))
+
+# 진행 막대로 위치 이동. 이동할 위치(ms)만은 요청에서 오므로,
+# 스크립트를 숫자 자리 앞(SEEK_HEAD)과 뒤(SEEK_TAIL)로 나눠 두고
+# Python에서 숫자인지 검사 + AppleScript에서 정수로 변환한 값만 그 사이에 끼운다.
+SEEK_HEAD, SEEK_TAIL = in_page("(function(){" + HELPERS + "return " + r"""
+(function () {
+  var p = nfPlayer(); if (!p) return "no_player";
+  var d = p.getDuration ? p.getDuration() : Infinity;
+  p.seek(Math.max(0, Math.min(d, __MS__))); return "seek";
+})()
+""".strip() + ";})()").split("__MS__")
+
+# 지금 보는 작품 정보 + 장면: DRM 때문에 영상 캡처는 검게 나오므로, 재생바 미리보기용 장면(트릭플레이, 10초 단위 320x180 JPEG)을 쓴다.
+FRAME_JS = in_page("(function(){" + HELPERS + "return " + r"""
+(function () {
+  var p = nfPlayer(); if (!p) return "no_player";
+  var t = p.getCurrentTime(), d = p.getDuration ? p.getDuration() : 0, img = "";
+  try {
+    var f = p.getTrickPlayFrame(t);
+    if (f && f.image && f.image.length) {
+      var b = f.image, s = "";
+      for (var i = 0; i < b.length; i += 8192) {
+        s += String.fromCharCode.apply(null, Array.prototype.slice.call(b, i, i + 8192));
+      }
+      img = "data:image/jpeg;base64," + btoa(s);
+    }
+  } catch (e) {}
+  var info = { show: "", season: "", n: 0, title: "" };
+  try {
+    var sh = nfShow(), v = sh.video, now = String(v.currentEpisode || sh.cur);
+    info.show = v.title || "";
+    (v.seasons || []).forEach(function (se, si) {
+      (se.episodes || []).forEach(function (e, ei) {
+        if (String(e.id || e.episodeId) === now) {
+          info.season = se.longName || se.title || ("시즌 " + (si + 1));
+          info.n = e.seq || ei + 1; info.title = e.title || "";
+        }
+      });
+    });
+  } catch (e) {}
+  return JSON.stringify({ img: img, t: t, d: d, paused: p.isPaused ? p.isPaused() : false, info: info });
+})()
+""".strip() + ";})()")
 
 # 경로 → (실행할 JS, 성공으로 볼 결과값들)
 ACTIONS = {
     "skip":   (SKIP_JS,   ("intro", "recap", "next", "skip")),
     "play":   (PLAY_JS,   ("play",)),
+    "toggle": (TOGGLE_JS, ("play", "pause")),
     "pause":  (PAUSE_JS,  ("pause",)),
     "back10": (BACK10_JS, ("back10",)),
     "fwd10":  (FWD10_JS,  ("fwd10",)),
@@ -213,6 +268,24 @@ FAIL_CODES = ("no_button", "no_netflix_tab", "no_player", "no_next", "no_prev", 
 APPLESCRIPT = r"""
 on run argv
   set js to item 1 of argv
+  if application "Google Chrome" is not running then return "no_netflix_tab"
+  tell application "Google Chrome"
+    repeat with w in windows
+      repeat with t in tabs of w
+        if (URL of t) contains "netflix.com/watch" then
+          return (execute t javascript js) as text
+        end if
+      end repeat
+    end repeat
+  end tell
+  return "no_netflix_tab"
+end run
+"""
+
+SEEK_APPLESCRIPT = r"""
+on run argv
+  set ms to (item 3 of argv) as integer
+  set js to (item 1 of argv) & (ms as text) & (item 2 of argv)
   if application "Google Chrome" is not running then return "no_netflix_tab"
   tell application "Google Chrome"
     repeat with w in windows
@@ -258,11 +331,11 @@ def explain_error(stderr):
     return "AppleScript 오류: " + (stderr.strip() or "알 수 없음")
 
 
-def osascript(script, arg):
+def osascript(script, *args):
     """(결과 문자열, None) 또는 (None, 오류 응답 dict)"""
     try:
         p = subprocess.run(
-            ["osascript", "-e", script, arg],
+            ["osascript", "-e", script, *args],
             capture_output=True, text=True, timeout=10,
         )
     except subprocess.TimeoutExpired:
@@ -297,6 +370,31 @@ def get_episodes():
     except ValueError:
         return {"ok": False, "reason": "no_episodes"}
     return {"ok": True, "show": data.get("show", ""), "seasons": data.get("seasons", [])}
+
+
+def get_frame():
+    result, err = osascript(APPLESCRIPT, FRAME_JS)
+    if err:
+        return err
+    try:
+        data = json.loads(result)
+    except ValueError:
+        return {"ok": False, "reason": result}
+    return {"ok": True, "image": data.get("img", ""), "time": data.get("t", 0),
+            "duration": data.get("d", 0), "paused": bool(data.get("paused")),
+            "info": data.get("info") or {}}
+
+
+def seek_to(ms):
+    # 숫자(정수 ms, 0 ~ 10시간)만 허용
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not 0 <= ms <= 36000000:
+        return {"ok": False, "reason": "잘못된 위치"}
+    result, err = osascript(SEEK_APPLESCRIPT, SEEK_HEAD, SEEK_TAIL, str(int(ms)))
+    if err:
+        return err
+    if result == "seek":
+        return {"ok": True, "clicked": "seek"}
+    return {"ok": False, "reason": result}
 
 
 def goto_episode(epid):
@@ -426,6 +524,7 @@ NETFLIX_PAGE = """<!DOCTYPE html>
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { margin: 0; height: 100%; }
+  body { height: 100dvh; }
   body {
     background: radial-gradient(120% 80% at 50% 38%, #1d2246 0%, var(--night) 55%, var(--night-deep) 100%);
     color: var(--mist);
@@ -436,62 +535,62 @@ NETFLIX_PAGE = """<!DOCTYPE html>
     padding: calc(env(safe-area-inset-top) + 8px) 22px calc(env(safe-area-inset-bottom) + 18px);
   }
 
-  #back { align-self: flex-start; min-height: 44px; display: flex; align-items: center;
-    padding: 0 4px; margin-bottom: 8px; color: var(--mist); font-size: 16px; font-weight: 600;
+  #back { align-self: flex-start; min-height: 40px; display: flex; align-items: center;
+    padding: 0 4px; margin-bottom: 6px; flex-shrink: 0; color: var(--mist); font-size: 16px; font-weight: 600;
     text-decoration: none; }
   #back:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 2px; border-radius: 8px; }
 
-  /* 리모컨의 큰 고무 키 하나 */
-  #skip {
-    flex: 1; width: 100%; margin-bottom: var(--travel);
-    border: none; border-radius: 48px; cursor: pointer;
-    background: linear-gradient(180deg, var(--amber-lit) 0%, var(--amber) 38%, #eaa82c 100%);
-    color: var(--ink);
-    box-shadow:
-      0 var(--travel) 0 var(--amber-side),
-      0 calc(var(--travel) + 18px) 50px rgba(245, 184, 65, .22),
-      inset 0 2px 0 rgba(255, 255, 255, .55),
-      inset 0 -6px 18px rgba(169, 113, 26, .35);
-    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3vh;
-    font: inherit; touch-action: manipulation;
-    transition: transform .07s ease-out, box-shadow .07s ease-out, filter .2s;
-  }
-  #skip.down {
-    transform: translateY(var(--travel));
-    box-shadow:
-      0 0 0 var(--amber-side),
-      0 6px 24px rgba(245, 184, 65, .18),
-      inset 0 2px 0 rgba(255, 255, 255, .4),
-      inset 0 -2px 10px rgba(169, 113, 26, .4);
-  }
-  #skip.busy { filter: saturate(.75) brightness(.92); }
-  #skip:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 6px; }
+  /* 지금 보는 장면: 화면 위쪽의 주인공 */
+  #now { flex-shrink: 0; }
+  #thumb { position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: 24px; overflow: hidden;
+    background: #1b2047; box-shadow: inset 0 0 0 1px rgba(169, 176, 214, .12), 0 18px 40px rgba(0, 0, 0, .35); }
+  #thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #thumb img[src=""] { display: none; }
+  #empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    padding: 20px; text-align: center; font-size: 15px; color: var(--mist); }
+  #now.has-shot #empty { display: none; }
+  #paused { position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(10, 13, 34, .45); }
+  #paused svg { width: 18%; fill: #fff; }
+  #now.is-paused #paused { display: flex; }
 
-  #glyph { width: min(38vw, 22vh); height: auto; overflow: visible; }
-  #glyph .arrows { transition: transform .32s cubic-bezier(.2, .8, .2, 1), opacity .32s; }
-  #skip.sent #glyph .arrows { transform: translateX(16px); }
-  #skip.miss #glyph .arrows { opacity: .35; }
+  /* 진행 막대: 끌어서 이동 */
+  #seek { -webkit-appearance: none; appearance: none; display: block; width: 100%; height: 36px;
+    margin: 8px 0 0; background: transparent; touch-action: none; cursor: pointer;
+    --pct: 0%; }
+  #seek::-webkit-slider-runnable-track { height: 6px; border-radius: 3px;
+    background: linear-gradient(90deg, var(--amber) var(--pct), #2b3166 var(--pct)); }
+  #seek::-moz-range-track { height: 6px; border-radius: 3px;
+    background: linear-gradient(90deg, var(--amber) var(--pct), #2b3166 var(--pct)); }
+  #seek::-webkit-slider-thumb { -webkit-appearance: none; width: 22px; height: 22px; margin-top: -8px;
+    border-radius: 50%; background: var(--amber-lit); box-shadow: 0 2px 8px rgba(0, 0, 0, .45); }
+  #seek::-moz-range-thumb { width: 22px; height: 22px; border: none; border-radius: 50%; background: var(--amber-lit); }
+  #seek.dragging::-webkit-slider-thumb { transform: scale(1.25); }
+  #seek:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 2px; border-radius: 8px; }
+  #times { display: flex; justify-content: space-between; margin-top: -4px;
+    font-size: 13px; font-weight: 600; color: var(--mist); font-variant-numeric: tabular-nums; }
+  #seek.dragging + #times #cur { color: var(--amber-lit); }
 
-  #label {
-    font-size: clamp(40px, 12vw, 64px); font-weight: 800;
-    letter-spacing: -0.04em; line-height: 1;
-  }
+  #show { margin: 12px 0 2px; font-size: 18px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.3;
+    color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #ep { margin: 0; font-size: 15px; line-height: 1.35; color: var(--mist);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   #msg {
-    min-height: 52px; padding: 10px 0 6px;
+    flex-shrink: 0; height: 40px; margin-top: auto;
     display: flex; align-items: center; justify-content: center; text-align: center;
-    font-size: 19px; font-weight: 600; line-height: 1.4; letter-spacing: -0.01em;
+    font-size: 18px; font-weight: 600; line-height: 1.4; letter-spacing: -0.01em;
     opacity: 0; transition: opacity .2s;
   }
   #msg.on { opacity: 1; }
   #msg.ok { color: var(--amber-lit); }
-  #msg.err { color: var(--rose); font-size: 16px; font-weight: 500; }
+  #msg.err { color: var(--rose); font-size: 15px; font-weight: 500; }
 
   /* 아래쪽 작은 키들: 같은 리모컨의 어두운 고무 키 */
   #pad { display: grid; grid-template-columns: repeat(12, 1fr); gap: 12px 10px;
-    padding-bottom: 8px; }
+    padding-bottom: 8px; flex-shrink: 0; }
   .key {
-    height: 78px; border: none; border-radius: 22px; cursor: pointer;
+    height: clamp(64px, 10vh, 96px); border: none; border-radius: 20px; cursor: pointer;
     background: linear-gradient(180deg, #2f3670 0%, #252b5c 100%);
     color: #dfe3ff; font: inherit; touch-action: manipulation;
     box-shadow: 0 7px 0 #0e1230, inset 0 1px 0 rgba(255, 255, 255, .14);
@@ -504,6 +603,14 @@ NETFLIX_PAGE = """<!DOCTYPE html>
   .key svg { width: 28px; height: 28px; fill: currentColor; }
   .key span { font-size: 13px; font-weight: 600; letter-spacing: -0.01em; color: var(--mist); }
   .key.row span { font-size: 15px; color: #dfe3ff; }
+  /* 건너뛰기는 가장 자주 쓰니 호박색 키로 */
+  .key.amber { background: linear-gradient(180deg, var(--amber-lit) 0%, var(--amber) 45%, #eaa82c 100%);
+    color: var(--ink); box-shadow: 0 7px 0 var(--amber-side), inset 0 1px 0 rgba(255, 255, 255, .5); }
+  .key.amber span { color: var(--ink); font-weight: 800; }
+  .key.amber.down { box-shadow: 0 0 0 var(--amber-side), inset 0 1px 0 rgba(255, 255, 255, .4); }
+  #toggle .i-play { display: none; }
+  #toggle.paused .i-play { display: block; }
+  #toggle.paused .i-pause { display: none; }
 
   /* 에피소드 목록: 아래에서 올라오는 시트 */
   #sheet { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column;
@@ -534,36 +641,37 @@ NETFLIX_PAGE = """<!DOCTYPE html>
   .key:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 4px; }
 
   @media (prefers-reduced-motion: reduce) {
-    #skip, #glyph .arrows, #msg, .key, #sheet { transition: none; }
-    #skip.sent #glyph .arrows { transform: none; }
+    #msg, .key, #sheet { transition: none; }
   }
 </style>
 </head>
 <body>
 <a id="back" href="/">‹ 처음으로</a>
-<button id="skip" data-action="skip" aria-describedby="msg">
-  <svg id="glyph" viewBox="0 0 120 80" aria-hidden="true">
-    <g class="arrows" fill="currentColor">
-      <path d="M6 8 Q6 2 11.5 5 L52 34.6 Q57 38 52 41.4 L11.5 75 Q6 78 6 72 Z"/>
-      <path d="M50 8 Q50 2 55.5 5 L96 34.6 Q101 38 96 41.4 L55.5 75 Q50 78 50 72 Z"/>
-      <rect x="102" y="4" width="12" height="72" rx="6"/>
-    </g>
-  </svg>
-  <span id="label">건너뛰기</span>
-</button>
+<section id="now" aria-label="지금 보는 것">
+  <div id="thumb">
+    <img id="shot" src="" alt="">
+    <p id="empty">넷플릭스 확인 중</p>
+    <div id="paused" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5.5" y="4" width="4.5" height="16" rx="1.4"/><rect x="14" y="4" width="4.5" height="16" rx="1.4"/></svg></div>
+  </div>
+  <input id="seek" type="range" min="0" max="0" step="1000" value="0" aria-label="재생 위치">
+  <div id="times"><span id="cur">0:00</span><span id="dur">0:00</span></div>
+  <p id="show"></p>
+  <p id="ep"></p>
+</section>
 <div id="msg" role="status" aria-live="polite"></div>
 <div id="pad">
   <button class="key" data-action="back10">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4V1L7 5l5 4V6a7 7 0 1 1-7 7H3a9 9 0 1 0 9-9z"/><text x="12" y="16.2" font-size="6.5" font-weight="800" text-anchor="middle">10</text></svg>
     <span>10초 전</span>
   </button>
-  <button class="key" data-action="play">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.4-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z"/></svg>
-    <span>재생</span>
+  <button class="key" id="toggle" data-action="toggle">
+    <svg class="i-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="4" width="4.5" height="16" rx="1.4"/><rect x="14" y="4" width="4.5" height="16" rx="1.4"/></svg>
+    <svg class="i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.4-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z"/></svg>
+    <span id="toggleLabel">일시정지</span>
   </button>
-  <button class="key" data-action="pause">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="4" width="4.5" height="16" rx="1.4"/><rect x="14" y="4" width="4.5" height="16" rx="1.4"/></svg>
-    <span>일시정지</span>
+  <button class="key amber" data-action="skip">
+    <svg viewBox="0 0 120 80" aria-hidden="true"><path d="M6 8 Q6 2 11.5 5 L52 34.6 Q57 38 52 41.4 L11.5 75 Q6 78 6 72 Z"/><path d="M50 8 Q50 2 55.5 5 L96 34.6 Q101 38 96 41.4 L55.5 75 Q50 78 50 72 Z"/><rect x="102" y="4" width="12" height="72" rx="6"/></svg>
+    <span>건너뛰기</span>
   </button>
   <button class="key" data-action="fwd10">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4V1l5 4-5 4V6a7 7 0 1 0 7 7h2a9 9 0 1 1-9-9z"/><text x="12" y="16.2" font-size="6.5" font-weight="800" text-anchor="middle">10</text></svg>
@@ -587,9 +695,8 @@ NETFLIX_PAGE = """<!DOCTYPE html>
   <div id="list"></div>
 </section>
 <script>
-  var btn = document.getElementById("skip");
   var msg = document.getElementById("msg");
-  var timer = null, glyphTimer = null, busy = false;
+  var timer = null, busy = false;
   var DONE = {
     intro: "인트로 넘김", recap: "이전 줄거리 넘김", next: "다음 화로 이동", skip: "건너뜀",
     play: "재생", pause: "일시정지", back10: "10초 뒤로", fwd10: "10초 앞으로", prev: "이전 화로 이동"
@@ -599,6 +706,7 @@ NETFLIX_PAGE = """<!DOCTYPE html>
     no_player: "재생 중인 영상 없음", no_next: "다음 화 없음", no_prev: "이전 화 없음",
     no_episodes: "에피소드 목록 없음 (영화이거나 목록을 못 읽음)"
   };
+  var OFFLINE = "Mac의 server.py가 꺼져 있거나 Wi-Fi가 다릅니다";
 
   function show(text, kind, ms) {
     msg.textContent = text;
@@ -606,28 +714,112 @@ NETFLIX_PAGE = """<!DOCTYPE html>
     clearTimeout(timer);
     timer = setTimeout(function () { msg.className = kind; }, ms);
   }
-  function flash(cls) {
-    btn.classList.remove("sent", "miss");
-    btn.classList.add(cls);
-    clearTimeout(glyphTimer);
-    glyphTimer = setTimeout(function () { btn.classList.remove(cls); }, 600);
+  function fail(d) {
+    if (REASON[d.reason]) show(REASON[d.reason], "", 2000);
+    else show(d.reason, "err", 5000);  // 설정/권한 오류는 읽을 시간을 더
   }
 
+  // 지금 보는 것 + 진행 막대
+  var now = document.getElementById("now"), shot = document.getElementById("shot");
+  var emptyEl = document.getElementById("empty");
+  var showEl = document.getElementById("show"), epEl = document.getElementById("ep");
+  var curEl = document.getElementById("cur"), durEl = document.getElementById("dur");
+  var seek = document.getElementById("seek");
+  var toggle = document.getElementById("toggle"), toggleLabel = document.getElementById("toggleLabel");
+  var state = { time: 0, duration: 0, paused: true, at: 0 };
+  var dragging = false, nowBusy = false, nowTimer = null;
+
+  function clock(ms) {
+    var s = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+    s = s % 60;
+    return (h ? h + ":" + (m < 10 ? "0" : "") : "") + m + ":" + (s < 10 ? "0" : "") + s;
+  }
+  function setPaused(paused) {
+    state.paused = paused;
+    now.classList.toggle("is-paused", paused);
+    toggle.classList.toggle("paused", paused);       // 멈춰 있으면 '재생' 키로
+    toggleLabel.textContent = paused ? "재생" : "일시정지";
+  }
+  function drawBar(t) {
+    var d = state.duration;
+    seek.max = d; if (!dragging) seek.value = t;
+    seek.style.setProperty("--pct", d ? Math.min(100, t / d * 100) + "%" : "0%");
+    curEl.textContent = clock(t); durEl.textContent = clock(d);
+  }
+  // 서버를 5초마다 부르는 사이에도 막대가 흐르도록 폰에서 시간을 이어서 계산
+  setInterval(function () {
+    if (dragging || state.paused || !state.duration) return;
+    drawBar(Math.min(state.duration, state.time + (Date.now() - state.at)));
+  }, 1000);
+
+  function refreshNow() {
+    if (nowBusy || document.hidden || dragging) return;
+    nowBusy = true;
+    fetch("/frame", { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (dragging) return;
+        if (!d.ok) {
+          shot.src = ""; now.classList.remove("has-shot");
+          emptyEl.textContent = REASON[d.reason] || "넷플릭스를 읽지 못함";
+          showEl.textContent = ""; epEl.textContent = "";
+          state.duration = 0; drawBar(0); setPaused(true);
+          return;
+        }
+        var i = d.info || {};
+        if (d.image) { shot.src = d.image; now.classList.add("has-shot"); }
+        shot.alt = i.show ? i.show + " 장면" : "";
+        showEl.textContent = i.show || "넷플릭스";
+        epEl.textContent = i.season ? i.season + " " + i.n + "화" + (i.title ? " " + i.title : "") : "";
+        state.time = d.time; state.duration = d.duration; state.at = Date.now();
+        setPaused(d.paused);
+        drawBar(d.time);
+      })
+      .catch(function () {})
+      .finally(function () { nowBusy = false; });
+  }
+  function soon(ms) { clearTimeout(nowTimer); nowTimer = setTimeout(refreshNow, ms || 900); }
+  refreshNow();
+  setInterval(refreshNow, 5000);
+  document.addEventListener("visibilitychange", refreshNow);
+
+  // 진행 막대: 끄는 동안은 시간만 보여주고, 손을 떼면 그 위치로 이동
+  seek.addEventListener("input", function () {
+    dragging = true; seek.classList.add("dragging");
+    drawBar(Number(seek.value));
+  });
+  seek.addEventListener("change", function () {
+    var ms = Number(seek.value);
+    if (navigator.vibrate) navigator.vibrate(20);
+    fetch("/seek", { method: "POST", headers: { "Content-Type": "application/json" },
+                     body: JSON.stringify({ ms: ms }) })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.ok) { state.time = ms; state.at = Date.now(); show(clock(ms) + "로 이동", "ok", 2000); }
+        else fail(d);
+      })
+      .catch(function () { show(OFFLINE, "err", 5000); })
+      .finally(function () { dragging = false; seek.classList.remove("dragging"); soon(1200); });
+  });
+
+  // 키들
   function send(el) {
     if (busy) return;
     busy = true;
-    var isSkip = el === btn;
     if (navigator.vibrate) navigator.vibrate(30);
-    if (isSkip) btn.classList.add("busy");
     fetch("/" + el.dataset.action, { method: "POST" })
       .then(function (r) { return r.json(); })
       .then(function (d) {
-        if (d.ok) { if (isSkip) flash("sent"); show(DONE[d.clicked] || d.clicked, "ok", 2000); }
-        else if (REASON[d.reason]) { if (isSkip) flash("miss"); show(REASON[d.reason], "", 2000); }
-        else { if (isSkip) flash("miss"); show(d.reason, "err", 5000); }  // 설정/권한 오류는 읽을 시간을 더
+        if (!d.ok) { fail(d); return; }
+        show(DONE[d.clicked] || d.clicked, "ok", 2000);
+        if (d.clicked === "play" || d.clicked === "pause") {
+          state.time = Number(seek.value); state.at = Date.now();
+          setPaused(d.clicked === "pause");
+        }
+        soon();
       })
-      .catch(function () { if (isSkip) flash("miss"); show("Mac의 server.py가 꺼져 있거나 Wi-Fi가 다릅니다", "err", 5000); })
-      .finally(function () { busy = false; btn.classList.remove("busy"); });
+      .catch(function () { show(OFFLINE, "err", 5000); })
+      .finally(function () { busy = false; });
   }
 
   // iOS에서 :active가 불안정해서 눌림 상태를 직접 관리
@@ -687,7 +879,7 @@ NETFLIX_PAGE = """<!DOCTYPE html>
         });
         if (current) current.scrollIntoView({ block: "center" });
       })
-      .catch(function () { listMessage("Mac의 server.py가 꺼져 있거나 Wi-Fi가 다릅니다"); });
+      .catch(function () { listMessage(OFFLINE); });
   });
   document.getElementById("close").addEventListener("click", closeSheet);
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeSheet(); });
@@ -699,10 +891,10 @@ NETFLIX_PAGE = """<!DOCTYPE html>
       .then(function (r) { return r.json(); })
       .then(function (d) {
         closeSheet();
-        if (d.ok) show(e.n + "화로 이동", "ok", 2000);
+        if (d.ok) { show(e.n + "화로 이동", "ok", 2000); setTimeout(refreshNow, 4000); }
         else show(REASON[d.reason] || d.reason, REASON[d.reason] ? "" : "err", 5000);
       })
-      .catch(function () { closeSheet(); show("Mac의 server.py가 꺼져 있거나 Wi-Fi가 다릅니다", "err", 5000); });
+      .catch(function () { closeSheet(); show(OFFLINE, "err", 5000); });
   }
 </script>
 </body>
@@ -720,6 +912,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def log_message(self, fmt, *args):
+        # 썸네일은 2초마다 불러서 로그가 넘치므로 숨김
+        if "/frame" not in (args[0] if args else ""):
+            super().log_message(fmt, *args)
+
     def do_GET(self):
         pages = {"/": HOME_PAGE, "/netflix": NETFLIX_PAGE}
         if self.path in pages:
@@ -733,13 +930,16 @@ class Handler(BaseHTTPRequestHandler):
             result = run_action(name)
         elif name == "episodes":
             result = get_episodes()
-        elif name == "goto":
+        elif name == "frame":
+            result = get_frame()
+        elif name in ("goto", "seek"):
             try:
                 length = min(int(self.headers.get("Content-Length") or 0), 1024)
-                epid = json.loads(self.rfile.read(length) or b"{}").get("id")
+                body = json.loads(self.rfile.read(length) or b"{}")
+                value = body.get("id" if name == "goto" else "ms")
             except (ValueError, AttributeError):
-                epid = None
-            result = goto_episode(epid)
+                value = None
+            result = goto_episode(value) if name == "goto" else seek_to(value)
         else:
             result = None
         if result is not None:
