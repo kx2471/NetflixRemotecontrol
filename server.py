@@ -175,7 +175,11 @@ EPISODES_JS = r"""
           title: s.longName || s.title || ("시즌 " + (s.seq || si + 1)),
           episodes: s.episodes.map(function (e, ei) {
             var id = String(e.id || e.episodeId);
-            return { id: id, n: e.seq || ei + 1, title: e.title || "", current: id === now };
+            var pics = (e.thumbs || []).concat(e.stills || []);
+            pics.sort(function (x, y) { return Math.abs(x.w - 480) - Math.abs(y.w - 480); });  // 폰에 맞는 크기
+            return { id: id, n: e.seq || ei + 1, title: e.title || "", current: id === now,
+                     synopsis: e.synopsis || "", thumb: pics.length ? pics[0].url : "",
+                     runtime: e.runtime || 0, watched: (e.bookmark && e.bookmark.offset) || 0 };
           })
         };
       })
@@ -369,6 +373,11 @@ def get_episodes():
         data = json.loads(result)
     except ValueError:
         return {"ok": False, "reason": "no_episodes"}
+    # 썸네일은 넷플릭스 이미지 서버(https) 주소만 통과
+    for season in data.get("seasons", []):
+        for ep in season.get("episodes", []):
+            if not str(ep.get("thumb", "")).startswith("https://"):
+                ep["thumb"] = ""
     return {"ok": True, "show": data.get("show", ""), "seasons": data.get("seasons", [])}
 
 
@@ -624,24 +633,46 @@ NETFLIX_PAGE = """<!DOCTYPE html>
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #close { width: 44px; height: 44px; border: none; border-radius: 22px; background: #252b5c;
     color: #dfe3ff; font-size: 22px; line-height: 1; cursor: pointer; }
-  #close:focus-visible, .ep:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 2px; }
+  #close:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 2px; }
   #list { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 0 16px 24px; }
   #list h3 { position: sticky; top: 0; margin: 0; padding: 14px 6px 8px; background: var(--night);
     font-size: 15px; font-weight: 700; color: var(--mist); }
-  .ep { display: flex; align-items: baseline; gap: 14px; width: 100%; min-height: 56px;
-    padding: 14px 16px; margin-bottom: 6px; border: none; border-radius: 16px;
-    background: #1b2047; color: #dfe3ff; font: inherit; text-align: left; cursor: pointer; }
-  .ep b { min-width: 2ch; font-size: 17px; font-weight: 800; color: var(--mist); font-variant-numeric: tabular-nums; }
-  .ep span { font-size: 16px; line-height: 1.35; }
-  .ep.now { background: var(--amber); color: var(--ink); }
-  .ep.now b { color: var(--ink); }
-  .ep:active { filter: brightness(1.2); }
+  /* 회차: 누르면 그 자리에서 펼쳐짐 */
+  .ep { margin-bottom: 8px; border-radius: 18px; background: #1b2047; overflow: hidden; }
+  .ep.now { box-shadow: inset 0 0 0 2px var(--amber); }
+  .ep-head { display: flex; align-items: baseline; gap: 14px; width: 100%; min-height: 56px;
+    padding: 15px 16px; border: none; background: none; color: #dfe3ff; font: inherit;
+    text-align: left; cursor: pointer; }
+  .ep-head b { min-width: 2ch; font-size: 17px; font-weight: 800; color: var(--mist); font-variant-numeric: tabular-nums; }
+  .ep.now .ep-head b { color: var(--amber); }
+  .ep-head .t { flex: 1; font-size: 16px; line-height: 1.35; }
+  .ep-head .m { font-size: 13px; color: var(--mist); white-space: nowrap; }
+  .ep-head .chev { width: 16px; height: 16px; fill: var(--mist); align-self: center;
+    transition: transform .25s; }
+  .ep.open .ep-head .chev { transform: rotate(180deg); }
+  .ep-head:active { background: rgba(255, 255, 255, .04); }
+  .ep-body { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .28s cubic-bezier(.2, .8, .2, 1); }
+  .ep.open .ep-body { grid-template-rows: 1fr; }
+  .ep-inner { overflow: hidden; }
+  .ep-pad { padding: 0 16px 16px; }
+  .ep-pic { position: relative; aspect-ratio: 16 / 9; border-radius: 12px; overflow: hidden; background: #252b5c; }
+  .ep-pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .ep-pic .w { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: rgba(0, 0, 0, .45); }
+  .ep-pic .w i { display: block; height: 100%; background: var(--amber); }
+  .ep-syn { margin: 12px 2px 14px; font-size: 15px; line-height: 1.55; color: #c9cee9; }
+  .ep-play { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; height: 52px;
+    border: none; border-radius: 14px; cursor: pointer; font: inherit; font-size: 17px; font-weight: 800;
+    background: linear-gradient(180deg, var(--amber-lit) 0%, var(--amber) 50%, #eaa82c 100%); color: var(--ink);
+    box-shadow: 0 5px 0 var(--amber-side); transition: transform .07s, box-shadow .07s; }
+  .ep-play:active { transform: translateY(5px); box-shadow: 0 0 0 var(--amber-side); }
+  .ep-play svg { width: 20px; height: 20px; fill: currentColor; }
+  .ep-head:focus-visible, .ep-play:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: -3px; }
   #listmsg { padding: 40px 22px; text-align: center; font-size: 17px; color: var(--mist); }
   .key.down { transform: translateY(7px); box-shadow: 0 0 0 #0e1230, inset 0 1px 0 rgba(255, 255, 255, .1); }
   .key:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 4px; }
 
   @media (prefers-reduced-motion: reduce) {
-    #msg, .key, #sheet { transition: none; }
+    #msg, .key, #sheet, .ep-body, .ep-head .chev, .ep-play { transition: none; }
   }
 </style>
 </head>
@@ -860,22 +891,13 @@ NETFLIX_PAGE = """<!DOCTYPE html>
       .then(function (d) {
         if (!d.ok) { listMessage(REASON[d.reason] || d.reason); return; }
         title.textContent = d.show || "에피소드";
-        list.innerHTML = "";
+        list.innerHTML = ""; openItem = null;
         var current = null;
         d.seasons.forEach(function (s) {
           var h = document.createElement("h3");
           h.textContent = s.title;
           list.appendChild(h);
-          s.episodes.forEach(function (e) {
-            var b = document.createElement("button");
-            b.className = "ep" + (e.current ? " now" : "");
-            var n = document.createElement("b"); n.textContent = e.n;
-            var t = document.createElement("span"); t.textContent = e.title;
-            b.appendChild(n); b.appendChild(t);
-            if (e.current) { b.setAttribute("aria-current", "true"); current = b; }
-            b.addEventListener("click", function () { goto(e); });
-            list.appendChild(b);
-          });
+          s.episodes.forEach(function (e) { var item = buildEpisode(e); if (e.current) current = item; });
         });
         if (current) current.scrollIntoView({ block: "center" });
       })
@@ -883,6 +905,70 @@ NETFLIX_PAGE = """<!DOCTYPE html>
   });
   document.getElementById("close").addEventListener("click", closeSheet);
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeSheet(); });
+
+  var openItem = null;
+  function el(tag, cls, text) {
+    var x = document.createElement(tag);
+    if (cls) x.className = cls;
+    if (text != null) x.textContent = text;
+    return x;
+  }
+  function minutes(sec) { return sec ? Math.round(sec / 60) + "분" : ""; }
+
+  function buildEpisode(e) {
+    var item = el("div", "ep" + (e.current ? " now" : ""));
+    var head = el("button", "ep-head");
+    var bodyId = "ep-" + e.id;
+    head.setAttribute("aria-expanded", "false");
+    head.setAttribute("aria-controls", bodyId);
+    if (e.current) head.setAttribute("aria-current", "true");
+    head.appendChild(el("b", "", e.n));
+    head.appendChild(el("span", "t", e.title));
+    head.appendChild(el("span", "m", e.current ? "보는 중" : minutes(e.runtime)));
+    head.insertAdjacentHTML("beforeend", '<svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M5.3 8.3a1 1 0 0 1 1.4 0L12 13.6l5.3-5.3a1 1 0 1 1 1.4 1.4l-6 6a1 1 0 0 1-1.4 0l-6-6a1 1 0 0 1 0-1.4z"/></svg>');
+
+    var body = el("div", "ep-body"); body.id = bodyId;
+    var inner = el("div", "ep-inner"), pad = el("div", "ep-pad");
+    var built = false;
+    function fill() {  // 펼칠 때 처음 한 번만 그림을 불러옴
+      if (built) return; built = true;
+      if (e.thumb) {
+        var pic = el("div", "ep-pic"), img = el("img");
+        img.src = e.thumb; img.alt = e.n + "화 " + e.title;
+        img.onerror = function () { pic.remove(); };
+        pic.appendChild(img);
+        if (e.watched && e.runtime) {
+          var w = el("div", "w"), bar = el("i");
+          bar.style.width = Math.min(100, e.watched / e.runtime * 100) + "%";
+          w.appendChild(bar); pic.appendChild(w);
+        }
+        pad.appendChild(pic);
+      }
+      if (e.synopsis) pad.appendChild(el("p", "ep-syn", e.synopsis));
+      var play = el("button", "ep-play");
+      play.insertAdjacentHTML("beforeend", '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.4-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z"/></svg>');
+      play.appendChild(el("span", "", "지금 재생"));
+      play.addEventListener("click", function () { goto(e); });
+      pad.appendChild(play);
+    }
+    inner.appendChild(pad); body.appendChild(inner);
+    item.appendChild(head); item.appendChild(body);
+
+    head.addEventListener("click", function () {
+      var opening = !item.classList.contains("open");
+      if (openItem && openItem !== item) setOpen(openItem, false);
+      if (opening) fill();
+      setOpen(item, opening);
+      if (opening) setTimeout(function () { item.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, 300);
+    });
+    list.appendChild(item);
+    return item;
+  }
+  function setOpen(item, open) {
+    item.classList.toggle("open", open);
+    item.querySelector(".ep-head").setAttribute("aria-expanded", open ? "true" : "false");
+    openItem = open ? item : (openItem === item ? null : openItem);
+  }
 
   function goto(e) {
     if (navigator.vibrate) navigator.vibrate(30);
