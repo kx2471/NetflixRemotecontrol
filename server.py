@@ -627,7 +627,7 @@ YT_VOLUME_HEAD, YT_VOLUME_TAIL = yt_in_page(r"""
 })()""").split("__NUM__")
 
 # 추천(홈 피드). 비동기 fetch라 시작 스크립트가 결과를 <html data-ytr="...">에 남기고,
-# AppleScript가 0.25초마다 읽어서 가져온다. '더 보기' 토큰도 페이지 안에 보관(요청 값 아님).
+# AppleScript가 0.25초마다 읽어서 가져온다. '더 보기' 토큰·이미 본 영상 목록도 페이지 안에 보관(요청 값 아님).
 YT_FEED_START = r"""
 (function () {
   var root = document.documentElement;
@@ -669,6 +669,8 @@ YT_FEED_START = r"""
              meta: parts.slice(1).join(" · "), dur: findDuration(l.contentImage) };
   }
   function parse(j) {
+    // 다음 쪽 토큰은 목록 끝의 continuationItemRenderer 것만 쓴다
+    // (위쪽 필터 칩 '실시간' 등에도 토큰이 있어서 아무거나 집으면 엉뚱한 목록이 나옴)
     var out = [], seen = {}, cont = "";
     (function walk(v) {
       if (!v || typeof v !== "object") return;
@@ -683,7 +685,12 @@ YT_FEED_START = r"""
         if (b.id && !seen[b.id]) { seen[b.id] = 1; out.push(b); }
         return;
       }
-      if (v.continuationCommand && v.continuationCommand.token) cont = v.continuationCommand.token;
+      if (v.continuationItemRenderer) {
+        var c = v.continuationItemRenderer.continuationEndpoint || {};
+        if (c.continuationCommand && c.continuationCommand.token) cont = c.continuationCommand.token;
+        return;
+      }
+      if (v.chipCloudRenderer || v.feedFilterChipBarRenderer) return;
       for (var k in v) walk(v[k]);
     })(j);
     return { videos: out, cont: cont };
@@ -697,35 +704,71 @@ YT_FEED_START = r"""
     var m = document.cookie.match(new RegExp("(?:^|; )" + name + "=([^;]*)"));
     return m ? m[1] : "";
   }
-  root.setAttribute("data-ytr", "pending");
-  try {
-    if (!window.ytcfg || !ytcfg.get || !ytcfg.get("INNERTUBE_CONTEXT")) { done("not_ready"); return "started"; }
-    var MORE = __MORE__;
-    if (MORE && !window.__remoteFeedCont) { done(JSON.stringify({ videos: [], more: false })); return "started"; }
-    var body = MORE ? { context: ytcfg.get("INNERTUBE_CONTEXT"), continuation: window.__remoteFeedCont }
-                    : { context: ytcfg.get("INNERTUBE_CONTEXT"), browseId: "FEwhat_to_watch" };
+  function api(endpoint, extra) {
+    var body = { context: ytcfg.get("INNERTUBE_CONTEXT") };
+    for (var k in extra) body[k] = extra[k];
     var sid = cookie("SAPISID") || cookie("__Secure-3PAPISID");
     var ts = Math.floor(Date.now() / 1000);
-    (sid ? sha1(ts + " " + sid + " " + location.origin) : Promise.resolve(""))
+    return (sid ? sha1(ts + " " + sid + " " + location.origin) : Promise.resolve(""))
       .then(function (h) {
         var headers = { "Content-Type": "application/json", "X-Origin": location.origin,
                         "X-Goog-AuthUser": String(ytcfg.get("SESSION_INDEX") || 0) };
         if (h) headers["Authorization"] = "SAPISIDHASH " + ts + "_" + h;
-        return fetch("/youtubei/v1/browse?prettyPrint=false", {
+        return fetch("/youtubei/v1/" + endpoint + "?prettyPrint=false", {
           method: "POST", credentials: "include", headers: headers, body: JSON.stringify(body) });
       })
       .then(function (r) { return r.json(); })
-      .then(function (j) {
-        var res = parse(j);
-        window.__remoteFeedCont = res.cont;
-        done({ videos: res.videos, more: !!res.cont });
-      })
-      .catch(function (e) { done("error:" + e); });
+      .then(parse);
+  }
+  // 이미 보여준 영상은 빼고 모은다. 모자라면 다음 쪽을 몇 번 더 받아 채운다.
+  function collect(endpoint, first, seen, want, pages) {
+    var got = [];
+    function step(extra, left) {
+      return api(endpoint, extra).then(function (res) {
+        res.videos.forEach(function (v) { if (!seen[v.id]) { seen[v.id] = 1; got.push(v); } });
+        window.__remoteFeed.cont = res.cont;
+        if (got.length < want && res.cont && left > 1) return step({ continuation: res.cont }, left - 1);
+        return { videos: got, more: !!res.cont };
+      });
+    }
+    return step(first, pages);
+  }
+  // 검색어는 16진수(0-9a-f)로만 들어온다 → 여기서 글자로 되돌린다
+  function unhex(h) {
+    var b = new Uint8Array(h.length / 2);
+    for (var i = 0; i < b.length; i++) b[i] = parseInt(h.substr(i * 2, 2), 16);
+    return new TextDecoder().decode(b);
+  }
+  root.setAttribute("data-ytr", "pending");
+  try {
+    if (!window.ytcfg || !ytcfg.get || !ytcfg.get("INNERTUBE_CONTEXT")) { done("not_ready"); return "started"; }
+    var MODE = "__MODE__", Q = "__Q__";
+    var F = window.__remoteFeed || (window.__remoteFeed = { kind: "browse", cont: "", homeSeen: {}, searchSeen: {} });
+    var job;
+    if (MODE === "home") {
+      // 새로고침할 때마다 이전에 보여준 것 말고 새 추천으로
+      F.kind = "browse";
+      job = collect("browse", { browseId: "FEwhat_to_watch" }, F.homeSeen, 16, 4).then(function (r) {
+        if (r.videos.length) return r;
+        F.homeSeen = {};  // 추천을 다 돌았으면 처음부터 다시
+        return collect("browse", { browseId: "FEwhat_to_watch" }, F.homeSeen, 16, 1);
+      });
+    } else if (MODE === "search") {
+      if (!/^([0-9a-f]{2}){1,200}$/.test(Q)) { done("error:bad_query"); return "started"; }
+      F.kind = "search"; F.searchSeen = {};
+      job = collect("search", { query: unhex(Q) }, F.searchSeen, 10, 2);
+    } else {
+      if (!F.cont) { done({ videos: [], more: false }); return "started"; }
+      job = collect(F.kind, { continuation: F.cont }, F.kind === "search" ? F.searchSeen : F.homeSeen, 8, 3);
+    }
+    job.then(done).catch(function (e) { done("error:" + e); });
   } catch (e) { done("error:" + e); }
   return "started";
 })()"""
-YT_FEED_JS = yt_in_page(YT_FEED_START.replace("__MORE__", "false"))
-YT_MORE_JS = yt_in_page(YT_FEED_START.replace("__MORE__", "true"))
+# 시작 스크립트. 검색어 자리(__Q__)는 숫자처럼 앞/뒤로 나눠 두고, 검사한 16진수만 끼운다.
+YT_FEED_HEAD, YT_FEED_TAIL = yt_in_page(YT_FEED_START.replace("__MODE__", "home")).split("__Q__")
+YT_MORE_HEAD, YT_MORE_TAIL = yt_in_page(YT_FEED_START.replace("__MODE__", "more")).split("__Q__")
+YT_SEARCH_HEAD, YT_SEARCH_TAIL = yt_in_page(YT_FEED_START.replace("__MODE__", "search")).split("__Q__")
 YT_READ_JS = r"""
 (function () {
   var d = document.documentElement, r = d.getAttribute("data-ytr");
@@ -789,8 +832,12 @@ YT_FULLSCREEN_APPLESCRIPT = FULLSCREEN_APPLESCRIPT.replace("netflix.com/watch", 
 # 추천 불러오기: 유튜브 탭이 하나도 없으면 Chrome에 유튜브 홈 탭을 연다("opened").
 YT_FEED_APPLESCRIPT = r"""
 on run argv
-  set startJs to item 1 of argv
-  set readJs to item 2 of argv
+  set q to item 4 of argv
+  repeat with c in characters of q
+    if "0123456789abcdef" does not contain (c as text) then return "bad_query"
+  end repeat
+  set startJs to (item 1 of argv) & q & (item 2 of argv)
+  set readJs to item 3 of argv
   if application "Google Chrome" is not running then return "no_chrome"
 """ + _YT_FIND + r"""
   tell application "Google Chrome"
@@ -862,11 +909,23 @@ def yt_state():
             "volume": d.get("vol", 100), "fullscreen": bool(d.get("fs")), "ad": bool(d.get("ad"))}
 
 
-def yt_feed(more=False):
-    result, err = osascript(YT_FEED_APPLESCRIPT, YT_MORE_JS if more else YT_FEED_JS, YT_READ_JS)
+def yt_feed(mode="home", query=""):
+    """mode: home(새 추천) / more(이어서) / search(검색).
+    검색어는 UTF-8 16진수로 바꿔 0-9a-f 글자만 스크립트 자리에 끼운다(스크립트로 해석될 수 없음)."""
+    if mode == "search":
+        if not isinstance(query, str) or not query.strip() or len(query) > 100:
+            return {"ok": False, "reason": "검색어를 입력하세요"}
+        q = query.strip().encode("utf-8").hex()
+        if len(q) > 400:
+            return {"ok": False, "reason": "검색어가 너무 김"}
+        head, tail = YT_SEARCH_HEAD, YT_SEARCH_TAIL
+    else:
+        q = ""
+        head, tail = (YT_MORE_HEAD, YT_MORE_TAIL) if mode == "more" else (YT_FEED_HEAD, YT_FEED_TAIL)
+    result, err = osascript(YT_FEED_APPLESCRIPT, head, tail, YT_READ_JS, q)
     if err:
         return err
-    if result in ("opened", "not_ready", "timeout", "no_chrome"):
+    if result in ("opened", "not_ready", "timeout", "no_chrome", "bad_query"):
         return {"ok": False, "reason": "yt_" + result}
     try:
         d = json.loads(result)
@@ -1741,6 +1800,19 @@ YOUTUBE_PAGE = """<!DOCTYPE html>
   .round:focus-visible, #playing:focus-visible, .vcard:focus-visible, #feedmsg button:focus-visible {
     outline: 3px solid var(--amber-lit); outline-offset: 2px; }
   #homeLink { display: flex; text-decoration: none; }
+  #search { position: relative; margin: 0 16px 12px; }
+  #search svg.lens { position: absolute; left: 14px; top: 50%; width: 20px; height: 20px; margin-top: -10px;
+    fill: #7d84b3; pointer-events: none; }
+  #q { width: 100%; height: 48px; padding: 0 48px 0 44px; border: 2px solid transparent; border-radius: 24px;
+    background: #1f2552; color: #fff; font: inherit; font-size: 17px; outline: none; -webkit-appearance: none; appearance: none; }
+  #q::placeholder { color: #7d84b3; }
+  #q::-webkit-search-cancel-button { display: none; }
+  #q:focus { border-color: var(--amber); }
+  #clearQ { position: absolute; right: 4px; top: 4px; width: 40px; height: 40px; border: none; border-radius: 20px;
+    background: transparent; color: var(--mist); display: none; align-items: center; justify-content: center; cursor: pointer; }
+  #clearQ.on { display: flex; }
+  #clearQ svg { width: 20px; height: 20px; fill: currentColor; }
+  #clearQ:focus-visible { outline: 3px solid var(--amber-lit); }
   #playing { display: none; align-items: center; gap: 12px; margin: 0 16px 12px; padding: 10px 14px 10px 10px;
     border: none; border-radius: 16px; background: #1f2552; color: #dfe3ff; text-align: left; cursor: pointer; }
   #playing.on { display: flex; }
@@ -1836,6 +1908,11 @@ YOUTUBE_PAGE = """<!DOCTYPE html>
     <h2 id="feedTitle">추천</h2>
     <button id="reload" class="round" aria-label="새로 불러오기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a7 7 0 1 0 6.7 9h-2.1A5 5 0 1 1 12 7c1.4 0 2.6.6 3.5 1.5L13 11h7V4l-2.5 2.5A8.9 8.9 0 0 0 12 5z"/></svg></button>
   </header>
+  <form id="search" role="search" action="#">
+    <svg class="lens" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 4a6.5 6.5 0 0 1 5.2 10.4l4 4a1 1 0 0 1-1.4 1.4l-4-4A6.5 6.5 0 1 1 10.5 4zm0 2a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9z"/></svg>
+    <input id="q" type="search" name="q" placeholder="유튜브 검색" enterkeyhint="search" autocomplete="off" maxlength="100" aria-label="유튜브 검색">
+    <button id="clearQ" type="button" aria-label="검색 지우고 추천으로"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.7 5.3 12 10.6l5.3-5.3a1 1 0 1 1 1.4 1.4L13.4 12l5.3 5.3a1 1 0 0 1-1.4 1.4L12 13.4l-5.3 5.3a1 1 0 0 1-1.4-1.4l5.3-5.3-5.3-5.3a1 1 0 0 1 1.4-1.4z"/></svg></button>
+  </form>
   <button id="playing" aria-label="재생 중인 영상의 리모컨으로">
     <img id="playingPic" src="" alt="">
     <div><small>재생 중</small><b id="playingTitle"></b></div>
@@ -1855,7 +1932,7 @@ YOUTUBE_PAGE = """<!DOCTYPE html>
   var REASON = {
     no_video: "재생 중인 영상 없음", no_youtube_tab: "유튜브 영상 탭 없음", no_ad_button: "넘길 광고 없음",
     yt_opened: "Mac에서 유튜브를 여는 중", yt_not_ready: "유튜브를 불러오는 중", yt_timeout: "유튜브 응답이 늦음",
-    yt_no_chrome: "Mac에서 Chrome이 꺼져 있음"
+    yt_no_chrome: "Mac에서 Chrome이 꺼져 있음", yt_bad_query: "검색어를 읽지 못함"
   };
   var OFFLINE = "Mac의 server.py가 꺼져 있거나 Wi-Fi가 다릅니다";
 
@@ -2024,6 +2101,9 @@ YOUTUBE_PAGE = """<!DOCTYPE html>
   var feed = document.getElementById("feed"), list = document.getElementById("list");
   var playing = document.getElementById("playing");
   var feedBusy = false, hasMore = false, loaded = false, retries = 0;
+  var feedMode = "home", feedQuery = "", feedSeq = 0;
+  var qInput = document.getElementById("q"), clearQ = document.getElementById("clearQ");
+  var feedTitle = document.getElementById("feedTitle");
   var sentinel = document.createElement("div"); sentinel.id = "sentinel";
 
   function el(tag, cls, text) {
@@ -2071,32 +2151,40 @@ YOUTUBE_PAGE = """<!DOCTYPE html>
     return b;
   }
 
+  // 추천/검색 결과 불러오기. 새로 부를 때는 이전 요청 결과가 늦게 와도 무시
   function loadFeed(more) {
-    if (feedBusy) return;
+    if (more && feedBusy) return;
+    var seq = ++feedSeq;
     feedBusy = true;
-    if (!more) { list.innerHTML = ""; hasMore = false; feedMessage("추천 영상을 불러오는 중"); }
-    post(more ? "more" : "feed")
+    var searching = feedMode === "search";
+    feedTitle.textContent = searching ? "검색 결과" : "추천";
+    if (!more) {
+      list.innerHTML = ""; hasMore = false; list.scrollTop = 0;
+      feedMessage(searching ? "검색하는 중" : "새 추천 영상을 불러오는 중");
+    }
+    post(more ? "more" : (searching ? "search" : "feed"), searching && !more ? { q: feedQuery } : undefined)
       .then(function (d) {
+        if (seq !== feedSeq) return "stale";
         clearFeedMessage();
         if (!d.ok) {
           // 유튜브 탭을 막 열었거나 아직 로딩 중이면 잠시 뒤 다시
           if ((d.reason === "yt_opened" || d.reason === "yt_not_ready") && retries < 8) {
             retries++;
             feedMessage(REASON[d.reason]);
-            setTimeout(function () { feedBusy = false; loadFeed(more); }, d.reason === "yt_opened" ? 3500 : 1500);
+            setTimeout(function () { if (seq === feedSeq) { feedBusy = false; loadFeed(more); } }, d.reason === "yt_opened" ? 3500 : 1500);
             return "wait";
           }
           feedMessage(REASON[d.reason] || d.reason, true);
           return;
         }
         retries = 0; loaded = true;
-        if (!more && !d.videos.length) { feedMessage("추천 영상이 없습니다", true); return; }
+        if (!more && !d.videos.length) { feedMessage(searching ? "검색 결과가 없습니다" : "추천 영상이 없습니다", !searching); return; }
         d.videos.forEach(function (v) { list.appendChild(card(v)); });
         hasMore = d.more;
         list.appendChild(sentinel);
       })
-      .catch(function () { clearFeedMessage(); feedMessage(OFFLINE, true); })
-      .then(function (r) { if (r !== "wait") feedBusy = false; });
+      .catch(function () { if (seq === feedSeq) { clearFeedMessage(); feedMessage(OFFLINE, true); } })
+      .then(function (r) { if (r !== "wait" && seq === feedSeq) feedBusy = false; });
   }
   // 목록 끝에 닿으면 더 불러오기
   new IntersectionObserver(function (entries) {
@@ -2122,7 +2210,22 @@ YOUTUBE_PAGE = """<!DOCTYPE html>
     openFeed();
   });
   playing.addEventListener("click", closeFeed);
-  document.getElementById("reload").addEventListener("click", function () { retries = 0; loadFeed(false); });
+  // 새로고침 = 검색을 끝내고, 이전에 보여준 것과 다른 새 추천으로
+  function showHome() {
+    feedMode = "home"; feedQuery = ""; qInput.value = ""; clearQ.classList.remove("on");
+    retries = 0; loadFeed(false);
+  }
+  document.getElementById("reload").addEventListener("click", showHome);
+  clearQ.addEventListener("click", showHome);
+  qInput.addEventListener("input", function () { clearQ.classList.toggle("on", qInput.value.length > 0); });
+  document.getElementById("search").addEventListener("submit", function (e) {
+    e.preventDefault();
+    var q = qInput.value.trim();
+    if (!q) return;
+    qInput.blur();
+    feedMode = "search"; feedQuery = q; retries = 0;
+    loadFeed(false);
+  });
 
   // 처음 들어오면 추천부터
   refreshNow();
@@ -2197,8 +2300,12 @@ class Handler(BaseHTTPRequestHandler):
             return yt_action(name)
         if name == "state":
             return yt_state()
-        if name in ("feed", "more"):
-            return yt_feed(more=(name == "more"))
+        if name == "feed":
+            return yt_feed("home")
+        if name == "more":
+            return yt_feed("more")
+        if name == "search":
+            return yt_feed("search", self._body_value("q"))
         if name == "fullscreen":
             return yt_fullscreen()
         if name == "play":
