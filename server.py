@@ -121,6 +121,17 @@ TOGGLE_JS = r"""
 })();
 """
 
+# 음소거 전환 (결과로 바뀐 뒤 상태를 돌려줌)
+MUTE_JS = r"""
+(function () {
+  var p = nfPlayer();
+  if (p) { var m = !p.isMuted(); p.setMuted(m); return m ? "muted" : "unmuted"; }
+  var v = nfVideo();
+  if (v) { v.muted = !v.muted; return v.muted ? "muted" : "unmuted"; }
+  return "no_player";
+})();
+"""
+
 # 넷플릭스는 video.currentTime을 직접 바꾸면 오류가 나서 내부 API(ms 단위)로 이동
 BACK10_JS = r"""
 (function () {
@@ -204,13 +215,13 @@ def in_page(code):
 
 
 # 넷플릭스 내부 API가 필요한 것들은 페이지 안에서 실행
-PLAY_JS, PAUSE_JS, TOGGLE_JS, BACK10_JS, FWD10_JS, NEXT_JS, PREV_JS, EPISODES_JS = (
+PLAY_JS, PAUSE_JS, TOGGLE_JS, MUTE_JS, BACK10_JS, FWD10_JS, NEXT_JS, PREV_JS, EPISODES_JS = (
     in_page("(function(){" + HELPERS + "return " + js.strip().rstrip(";") + ";})()") for js in
-    (PLAY_JS, PAUSE_JS, TOGGLE_JS, BACK10_JS, FWD10_JS, NEXT_JS, PREV_JS, EPISODES_JS))
+    (PLAY_JS, PAUSE_JS, TOGGLE_JS, MUTE_JS, BACK10_JS, FWD10_JS, NEXT_JS, PREV_JS, EPISODES_JS))
 
-# 진행 막대로 위치 이동. 이동할 위치(ms)만은 요청에서 오므로,
-# 스크립트를 숫자 자리 앞(SEEK_HEAD)과 뒤(SEEK_TAIL)로 나눠 두고
-# Python에서 숫자인지 검사 + AppleScript에서 정수로 변환한 값만 그 사이에 끼운다.
+# 진행 막대(위치 ms)와 음량 막대(0~100)는 숫자가 요청에서 오므로,
+# 스크립트를 숫자 자리 앞(*_HEAD)과 뒤(*_TAIL)로 나눠 두고
+# Python에서 숫자 범위 검사 + AppleScript에서 정수로 변환한 값만 그 사이에 끼운다.
 SEEK_HEAD, SEEK_TAIL = in_page("(function(){" + HELPERS + "return " + r"""
 (function () {
   var p = nfPlayer(); if (!p) return "no_player";
@@ -218,6 +229,17 @@ SEEK_HEAD, SEEK_TAIL = in_page("(function(){" + HELPERS + "return " + r"""
   p.seek(Math.max(0, Math.min(d, __MS__))); return "seek";
 })()
 """.strip() + ";})()").split("__MS__")
+
+VOLUME_HEAD, VOLUME_TAIL = in_page("(function(){" + HELPERS + "return " + r"""
+(function () {
+  var n = Math.max(0, Math.min(100, __VOL__)) / 100;
+  var p = nfPlayer();
+  if (p) { p.setVolume(n); if (n > 0 && p.isMuted()) p.setMuted(false); return "volume"; }
+  var v = nfVideo();
+  if (v) { v.volume = n; if (n > 0) v.muted = false; return "volume"; }
+  return "no_player";
+})()
+""".strip() + ";})()").split("__VOL__")
 
 # 지금 보는 작품 정보 + 장면: DRM 때문에 영상 캡처는 검게 나오므로, 재생바 미리보기용 장면(트릭플레이, 10초 단위 320x180 JPEG)을 쓴다.
 FRAME_JS = in_page("(function(){" + HELPERS + "return " + r"""
@@ -247,7 +269,10 @@ FRAME_JS = in_page("(function(){" + HELPERS + "return " + r"""
       });
     });
   } catch (e) {}
-  return JSON.stringify({ img: img, t: t, d: d, paused: p.isPaused ? p.isPaused() : false, info: info });
+  return JSON.stringify({ img: img, t: t, d: d, paused: p.isPaused ? p.isPaused() : false, info: info,
+                         fs: !!document.fullscreenElement,
+                         vol: p.getVolume ? Math.round(p.getVolume() * 100) : 100,
+                         muted: p.isMuted ? p.isMuted() : false });
 })()
 """.strip() + ";})()")
 
@@ -256,6 +281,7 @@ ACTIONS = {
     "skip":   (SKIP_JS,   ("intro", "recap", "next", "skip")),
     "play":   (PLAY_JS,   ("play",)),
     "toggle": (TOGGLE_JS, ("play", "pause")),
+    "mute":   (MUTE_JS,   ("muted", "unmuted")),
     "pause":  (PAUSE_JS,  ("pause",)),
     "back10": (BACK10_JS, ("back10",)),
     "fwd10":  (FWD10_JS,  ("fwd10",)),
@@ -286,16 +312,53 @@ on run argv
 end run
 """
 
-SEEK_APPLESCRIPT = r"""
+NUMBER_APPLESCRIPT = r"""
 on run argv
-  set ms to (item 3 of argv) as integer
-  set js to (item 1 of argv) & (ms as text) & (item 2 of argv)
+  set num to (item 3 of argv) as integer
+  set js to (item 1 of argv) & (num as text) & (item 2 of argv)
   if application "Google Chrome" is not running then return "no_netflix_tab"
   tell application "Google Chrome"
     repeat with w in windows
       repeat with t in tabs of w
         if (URL of t) contains "netflix.com/watch" then
           return (execute t javascript js) as text
+        end if
+      end repeat
+    end repeat
+  end tell
+  return "no_netflix_tab"
+end run
+"""
+
+# 전체화면 전환.
+# 켜기: 브라우저는 스크립트만으로는 전체화면을 허용하지 않아서(사용자 동작 필요),
+#       넷플릭스 탭을 앞으로 가져온 뒤 실제 'f' 키(넷플릭스 전체화면 단축키)를 보낸다.
+#       → macOS '손쉬운 사용' 권한 필요.
+# 해제: 스크립트로 바로 가능해서 키 입력 없이 처리.
+FS_STATE_JS = "document.fullscreenElement ? 'on' : 'off';"
+FS_EXIT_JS = "document.exitFullscreen(); 'ok';"
+FULLSCREEN_APPLESCRIPT = r"""
+on run argv
+  set stateJs to item 1 of argv
+  set exitJs to item 2 of argv
+  if application "Google Chrome" is not running then return "no_netflix_tab"
+  tell application "Google Chrome"
+    repeat with w in windows
+      set i to 0
+      repeat with t in tabs of w
+        set i to i + 1
+        if (URL of t) contains "netflix.com/watch" then
+          if ((execute t javascript stateJs) as text) is "on" then
+            execute t javascript exitJs
+            return "fs_off"
+          end if
+          if minimized of w then set minimized of w to false
+          set active tab index of w to i
+          set index of w to 1
+          activate
+          delay 0.4
+          tell application "System Events" to keystroke "f"
+          return "fs_on"
         end if
       end repeat
     end repeat
@@ -326,9 +389,13 @@ end run
 
 def explain_error(stderr):
     """osascript 오류 메시지를 알기 쉬운 문장으로 바꾼다."""
+    if ("-1719" in stderr or "-25211" in stderr or "keystroke" in stderr
+            or "키 입력" in stderr or "손쉬운 사용" in stderr or "assistive" in stderr):
+        return ("손쉬운 사용 권한 없음: 시스템 설정 → 개인정보 보호 및 보안 → 손쉬운 사용에서 "
+                "서버를 실행한 터미널 앱을 켜세요 (전체화면 켜기에만 필요)")
     if "-1743" in stderr or "Not authorized" in stderr or "권한" in stderr:
         return ("권한 없음: 시스템 설정 → 개인정보 보호 및 보안 → 자동화에서 "
-                "터미널의 'Google Chrome' 제어를 켜세요")
+                "터미널의 'Google Chrome' 및 'System Events' 제어를 켜세요")
     if "JavaScript" in stderr or "자바스크립트" in stderr:
         return ("Chrome 설정 꺼짐: Chrome 메뉴 보기 → 개발자 → "
                 "'Apple Events의 자바스크립트 허용'을 켜세요")
@@ -391,18 +458,40 @@ def get_frame():
         return {"ok": False, "reason": result}
     return {"ok": True, "image": data.get("img", ""), "time": data.get("t", 0),
             "duration": data.get("d", 0), "paused": bool(data.get("paused")),
-            "info": data.get("info") or {}}
+            "info": data.get("info") or {}, "fullscreen": bool(data.get("fs")),
+            "volume": data.get("vol", 100), "muted": bool(data.get("muted"))}
+
+
+def toggle_fullscreen():
+    result, err = osascript(FULLSCREEN_APPLESCRIPT, FS_STATE_JS, FS_EXIT_JS)
+    if err:
+        return err
+    if result in ("fs_on", "fs_off"):
+        return {"ok": True, "clicked": result}
+    return {"ok": False, "reason": result}
 
 
 def seek_to(ms):
     # 숫자(정수 ms, 0 ~ 10시간)만 허용
     if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not 0 <= ms <= 36000000:
         return {"ok": False, "reason": "잘못된 위치"}
-    result, err = osascript(SEEK_APPLESCRIPT, SEEK_HEAD, SEEK_TAIL, str(int(ms)))
+    result, err = osascript(NUMBER_APPLESCRIPT, SEEK_HEAD, SEEK_TAIL, str(int(ms)))
     if err:
         return err
     if result == "seek":
         return {"ok": True, "clicked": "seek"}
+    return {"ok": False, "reason": result}
+
+
+def set_volume(vol):
+    # 숫자(0 ~ 100)만 허용
+    if isinstance(vol, bool) or not isinstance(vol, (int, float)) or not 0 <= vol <= 100:
+        return {"ok": False, "reason": "잘못된 음량"}
+    result, err = osascript(NUMBER_APPLESCRIPT, VOLUME_HEAD, VOLUME_TAIL, str(int(vol)))
+    if err:
+        return err
+    if result == "volume":
+        return {"ok": True, "clicked": "volume"}
     return {"ok": False, "reason": result}
 
 
@@ -585,6 +674,31 @@ NETFLIX_PAGE = """<!DOCTYPE html>
   #ep { margin: 0; font-size: 15px; line-height: 1.35; color: var(--mist);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+  /* 음량: 음소거 키 + 막대 */
+  #volrow { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+  #mute { flex-shrink: 0; width: 44px; height: 44px; border: none; border-radius: 22px; cursor: pointer;
+    background: #252b5c; color: #dfe3ff; display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 4px 0 #0e1230; transition: transform .07s, box-shadow .07s; }
+  #mute.down { transform: translateY(4px); box-shadow: 0 0 0 #0e1230; }
+  #mute svg { width: 22px; height: 22px; fill: currentColor; }
+  #mute .i-off { display: none; }
+  #mute.muted { background: var(--rose); color: var(--ink); }
+  #mute.muted .i-on { display: none; }
+  #mute.muted .i-off { display: block; }
+  #mute:focus-visible, #vol:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 2px; }
+  #vol { -webkit-appearance: none; appearance: none; flex: 1; height: 36px; margin: 0;
+    background: transparent; touch-action: none; cursor: pointer; --pct: 100%; }
+  #vol::-webkit-slider-runnable-track { height: 6px; border-radius: 3px;
+    background: linear-gradient(90deg, #dfe3ff var(--pct), #2b3166 var(--pct)); }
+  #vol::-moz-range-track { height: 6px; border-radius: 3px;
+    background: linear-gradient(90deg, #dfe3ff var(--pct), #2b3166 var(--pct)); }
+  #vol::-webkit-slider-thumb { -webkit-appearance: none; width: 20px; height: 20px; margin-top: -7px;
+    border-radius: 50%; background: #fff; box-shadow: 0 2px 8px rgba(0, 0, 0, .45); }
+  #vol::-moz-range-thumb { width: 20px; height: 20px; border: none; border-radius: 50%; background: #fff; }
+  #volrow.muted #vol { opacity: .4; }
+  #volnum { width: 3ch; text-align: right; font-size: 13px; font-weight: 600; color: var(--mist);
+    font-variant-numeric: tabular-nums; }
+
   #msg {
     flex-shrink: 0; height: 40px; margin-top: auto;
     display: flex; align-items: center; justify-content: center; text-align: center;
@@ -617,6 +731,9 @@ NETFLIX_PAGE = """<!DOCTYPE html>
     color: var(--ink); box-shadow: 0 7px 0 var(--amber-side), inset 0 1px 0 rgba(255, 255, 255, .5); }
   .key.amber span { color: var(--ink); font-weight: 800; }
   .key.amber.down { box-shadow: 0 0 0 var(--amber-side), inset 0 1px 0 rgba(255, 255, 255, .4); }
+  #fs .i-exit { display: none; }
+  #fs.on .i-exit { display: block; }
+  #fs.on .i-enter { display: none; }
   #toggle .i-play { display: none; }
   #toggle.paused .i-play { display: block; }
   #toggle.paused .i-pause { display: none; }
@@ -672,7 +789,7 @@ NETFLIX_PAGE = """<!DOCTYPE html>
   .key:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 4px; }
 
   @media (prefers-reduced-motion: reduce) {
-    #msg, .key, #sheet, .ep-body, .ep-head .chev, .ep-play { transition: none; }
+    #msg, .key, #sheet, .ep-body, .ep-head .chev, .ep-play, #mute { transition: none; }
   }
 </style>
 </head>
@@ -688,6 +805,14 @@ NETFLIX_PAGE = """<!DOCTYPE html>
   <div id="times"><span id="cur">0:00</span><span id="dur">0:00</span></div>
   <p id="show"></p>
   <p id="ep"></p>
+  <div id="volrow">
+    <button id="mute" data-action="mute" aria-label="음소거">
+      <svg class="i-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.2L11.6 5.6A.9.9 0 0 1 13 6.3v11.4a.9.9 0 0 1-1.4.7L7.2 14.5H4a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1z"/><path d="M15.6 8.4a1 1 0 0 1 1.4.1 5.4 5.4 0 0 1 0 7 1 1 0 1 1-1.5-1.3 3.4 3.4 0 0 0 0-4.4 1 1 0 0 1 .1-1.4z"/><path d="M18.2 5.6a1 1 0 0 1 1.4 0 9.2 9.2 0 0 1 0 12.8 1 1 0 1 1-1.4-1.4 7.2 7.2 0 0 0 0-10 1 1 0 0 1 0-1.4z"/></svg>
+      <svg class="i-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.2L11.6 5.6A.9.9 0 0 1 13 6.3v11.4a.9.9 0 0 1-1.4.7L7.2 14.5H4a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1z"/><path d="M16.3 9.3a1 1 0 0 1 1.4 0l1.3 1.3 1.3-1.3a1 1 0 1 1 1.4 1.4L20.4 12l1.3 1.3a1 1 0 0 1-1.4 1.4L19 13.4l-1.3 1.3a1 1 0 0 1-1.4-1.4l1.3-1.3-1.3-1.3a1 1 0 0 1 0-1.4z"/></svg>
+    </button>
+    <input id="vol" type="range" min="0" max="100" step="1" value="100" aria-label="음량">
+    <span id="volnum">100</span>
+  </div>
 </section>
 <div id="msg" role="status" aria-live="polite"></div>
 <div id="pad">
@@ -708,17 +833,22 @@ NETFLIX_PAGE = """<!DOCTYPE html>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4V1l5 4-5 4V6a7 7 0 1 0 7 7h2a9 9 0 1 1-9-9z"/><text x="12" y="16.2" font-size="6.5" font-weight="800" text-anchor="middle">10</text></svg>
     <span>10초 후</span>
   </button>
-  <button class="key wide row" data-action="prev">
+  <button class="key" data-action="prev">
     <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="5" width="2.6" height="14" rx="1.2"/><path d="M19.5 6.2v11.6a.9.9 0 0 1-1.4.74L9.6 12.74a.9.9 0 0 1 0-1.48l8.5-5.8a.9.9 0 0 1 1.4.74z"/></svg>
     <span>이전 화</span>
   </button>
-  <button class="key wide row" id="eps">
+  <button class="key" id="eps">
     <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="3" height="3" rx="1"/><rect x="8" y="5.4" width="13" height="2.2" rx="1.1"/><rect x="3" y="10.5" width="3" height="3" rx="1"/><rect x="8" y="10.9" width="13" height="2.2" rx="1.1"/><rect x="3" y="16" width="3" height="3" rx="1"/><rect x="8" y="16.4" width="13" height="2.2" rx="1.1"/></svg>
     <span>목록</span>
   </button>
-  <button class="key wide row" data-action="next">
-    <span>다음 화</span>
+  <button class="key" id="fs" data-action="fullscreen">
+    <svg class="i-enter" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V5a1 1 0 0 1 1-1h4a1 1 0 1 1 0 2H6v3a1 1 0 1 1-2 0zm11-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v4a1 1 0 1 1-2 0V6h-2a1 1 0 0 1-1-1zM5 14a1 1 0 0 1 1 1v3h3a1 1 0 1 1 0 2H5a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1zm14 0a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 1 1 0-2h3v-3a1 1 0 0 1 1-1z"/></svg>
+    <svg class="i-exit" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H5a1 1 0 1 1 0-2h3V5a1 1 0 0 1 1-1zm6 0a1 1 0 0 1 1 1v3h3a1 1 0 1 1 0 2h-4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 15a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v4a1 1 0 1 1-2 0v-3H5a1 1 0 0 1-1-1zm10 0a1 1 0 0 1 1-1h4a1 1 0 1 1 0 2h-3v3a1 1 0 1 1-2 0z"/></svg>
+    <span id="fsLabel">전체화면</span>
+  </button>
+  <button class="key" data-action="next">
     <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="16.9" y="5" width="2.6" height="14" rx="1.2"/><path d="M4.5 6.2v11.6a.9.9 0 0 0 1.4.74l8.5-5.8a.9.9 0 0 0 0-1.48l-8.5-5.8a.9.9 0 0 0-1.4.74z"/></svg>
+    <span>다음 화</span>
   </button>
 </div>
 <section id="sheet" role="dialog" aria-modal="true" aria-labelledby="showtitle">
@@ -730,7 +860,8 @@ NETFLIX_PAGE = """<!DOCTYPE html>
   var timer = null, busy = false;
   var DONE = {
     intro: "인트로 넘김", recap: "이전 줄거리 넘김", next: "다음 화로 이동", skip: "건너뜀",
-    play: "재생", pause: "일시정지", back10: "10초 뒤로", fwd10: "10초 앞으로", prev: "이전 화로 이동"
+    play: "재생", pause: "일시정지", back10: "10초 뒤로", fwd10: "10초 앞으로", prev: "이전 화로 이동",
+    fs_on: "전체화면", fs_off: "전체화면 해제", muted: "음소거", unmuted: "음소거 해제"
   };
   var REASON = {
     no_button: "넘길 버튼 없음", no_netflix_tab: "넷플릭스 탭 없음",
@@ -757,6 +888,10 @@ NETFLIX_PAGE = """<!DOCTYPE html>
   var curEl = document.getElementById("cur"), durEl = document.getElementById("dur");
   var seek = document.getElementById("seek");
   var toggle = document.getElementById("toggle"), toggleLabel = document.getElementById("toggleLabel");
+  var fsKey = document.getElementById("fs"), fsLabel = document.getElementById("fsLabel");
+  var muteKey = document.getElementById("mute"), volrow = document.getElementById("volrow");
+  var vol = document.getElementById("vol"), volnum = document.getElementById("volnum");
+  var volDragging = false;
   var state = { time: 0, duration: 0, paused: true, at: 0 };
   var dragging = false, nowBusy = false, nowTimer = null;
 
@@ -770,6 +905,20 @@ NETFLIX_PAGE = """<!DOCTYPE html>
     now.classList.toggle("is-paused", paused);
     toggle.classList.toggle("paused", paused);       // 멈춰 있으면 '재생' 키로
     toggleLabel.textContent = paused ? "재생" : "일시정지";
+  }
+  function setFullscreen(on) {
+    fsKey.classList.toggle("on", on);
+    fsLabel.textContent = on ? "해제" : "전체화면";
+    fsKey.setAttribute("aria-label", on ? "전체화면 해제" : "전체화면");
+  }
+  function setMuted(m) {
+    muteKey.classList.toggle("muted", m); volrow.classList.toggle("muted", m);
+    muteKey.setAttribute("aria-label", m ? "음소거 해제" : "음소거");
+  }
+  function drawVol(v) {
+    if (!volDragging) vol.value = v;
+    vol.style.setProperty("--pct", v + "%");
+    volnum.textContent = v;
   }
   function drawBar(t) {
     var d = state.duration;
@@ -805,6 +954,9 @@ NETFLIX_PAGE = """<!DOCTYPE html>
         state.time = d.time; state.duration = d.duration; state.at = Date.now();
         setPaused(d.paused);
         drawBar(d.time);
+        setFullscreen(d.fullscreen);
+        setMuted(d.muted);
+        if (!volDragging) drawVol(d.volume);
       })
       .catch(function () {})
       .finally(function () { nowBusy = false; });
@@ -833,6 +985,21 @@ NETFLIX_PAGE = """<!DOCTYPE html>
       .finally(function () { dragging = false; seek.classList.remove("dragging"); soon(1200); });
   });
 
+  // 음량 막대: 끄는 동안 숫자만 바꾸고, 손을 떼면 적용
+  vol.addEventListener("input", function () { volDragging = true; drawVol(Number(vol.value)); });
+  vol.addEventListener("change", function () {
+    var v = Number(vol.value);
+    fetch("/volume", { method: "POST", headers: { "Content-Type": "application/json" },
+                       body: JSON.stringify({ vol: v }) })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.ok) { show("음량 " + v, "ok", 1500); if (v > 0) setMuted(false); }
+        else fail(d);
+      })
+      .catch(function () { show(OFFLINE, "err", 5000); })
+      .finally(function () { volDragging = false; soon(1200); });
+  });
+
   // 키들
   function send(el) {
     if (busy) return;
@@ -847,6 +1014,8 @@ NETFLIX_PAGE = """<!DOCTYPE html>
           state.time = Number(seek.value); state.at = Date.now();
           setPaused(d.clicked === "pause");
         }
+        if (d.clicked === "fs_on" || d.clicked === "fs_off") setFullscreen(d.clicked === "fs_on");
+        if (d.clicked === "muted" || d.clicked === "unmuted") setMuted(d.clicked === "muted");
         soon();
       })
       .catch(function () { show(OFFLINE, "err", 5000); })
@@ -1018,14 +1187,17 @@ class Handler(BaseHTTPRequestHandler):
             result = get_episodes()
         elif name == "frame":
             result = get_frame()
-        elif name in ("goto", "seek"):
+        elif name == "fullscreen":
+            result = toggle_fullscreen()
+        elif name in ("goto", "seek", "volume"):
             try:
                 length = min(int(self.headers.get("Content-Length") or 0), 1024)
                 body = json.loads(self.rfile.read(length) or b"{}")
-                value = body.get("id" if name == "goto" else "ms")
+                value = body.get({"goto": "id", "seek": "ms", "volume": "vol"}[name])
             except (ValueError, AttributeError):
                 value = None
-            result = goto_episode(value) if name == "goto" else seek_to(value)
+            handler = {"goto": goto_episode, "seek": seek_to, "volume": set_volume}[name]
+            result = handler(value)
         else:
             result = None
         if result is not None:
