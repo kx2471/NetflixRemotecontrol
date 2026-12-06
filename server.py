@@ -337,16 +337,28 @@ end run
 """
 
 # 전체화면 전환.
-# 켜기: 브라우저는 스크립트만으로는 전체화면을 허용하지 않아서(사용자 동작 필요),
-#       넷플릭스 탭을 앞으로 가져온 뒤 실제 'f' 키(넷플릭스 전체화면 단축키)를 보낸다.
+# 켜기: 브라우저는 실제 키 입력 같은 사용자 동작 직후에만 전체화면을 허용한다.
+#       그래서 탭을 앞으로 가져와 아무 기능 없는 F13 키를 한 번 보내고(→ 잠깐 허용 상태가 됨),
+#       그 사이에 페이지의 전체화면 버튼을 누른다. 'f' 단축키는 한글 입력 상태에서 'ㄹ'이 되어 안 먹으므로 쓰지 않음.
 #       → macOS '손쉬운 사용' 권한 필요.
 # 해제: 스크립트로 바로 가능해서 키 입력 없이 처리.
 FS_STATE_JS = "document.fullscreenElement ? 'on' : 'off';"
+# 넷플릭스 전체화면 켜기 (F13 키 직후 실행됨): 넷플릭스 버튼이 보이면 그것, 아니면 플레이어 영역을 직접
+NF_FS_ENTER_JS = r"""
+(function () {
+  var b = document.querySelector('[data-uia="control-fullscreen-enter"]');
+  if (b) { b.click(); return "fs_on"; }
+  var el = document.querySelector('[data-uia="watch-video"]') || document.querySelector(".watch-video") ||
+           document.documentElement;
+  el.requestFullscreen(); return "fs_on";
+})();
+"""
 FS_EXIT_JS = "document.exitFullscreen(); 'ok';"
 FULLSCREEN_APPLESCRIPT = r"""
 on run argv
   set stateJs to item 1 of argv
   set exitJs to item 2 of argv
+  set enterJs to item 3 of argv
   if application "Google Chrome" is not running then return "no_netflix_tab"
   tell application "Google Chrome"
     repeat with w in windows
@@ -363,8 +375,9 @@ on run argv
           set index of w to 1
           activate
           delay 0.4
-          tell application "System Events" to keystroke "f"
-          return "fs_on"
+          tell application "System Events" to key code 105
+          delay 0.15
+          return (execute t javascript enterJs) as text
         end if
       end repeat
     end repeat
@@ -469,7 +482,7 @@ def get_frame():
 
 
 def toggle_fullscreen():
-    result, err = osascript(FULLSCREEN_APPLESCRIPT, FS_STATE_JS, FS_EXIT_JS)
+    result, err = osascript(FULLSCREEN_APPLESCRIPT, FS_STATE_JS, FS_EXIT_JS, NF_FS_ENTER_JS)
     if err:
         return err
     if result in ("fs_on", "fs_off"):
@@ -759,6 +772,15 @@ on run argv
 end run
 """
 
+# 전체화면 켜기 (F13 키 직후 실행됨): 유튜브 전체화면 버튼, 없으면 플레이어를 직접
+YT_FS_ENTER_JS = yt_in_page(r"""
+(function () {
+  if (ytClick(".ytp-fullscreen-button")) return "fs_on";
+  var p = document.getElementById("movie_player");
+  if (p && p.requestFullscreen) { p.requestFullscreen(); return "fs_on"; }
+  return "no_video";
+})()""")
+
 YT_NUMBER_APPLESCRIPT = NUMBER_APPLESCRIPT.replace("netflix.com/watch", "://www.youtube.com/watch") \
                                           .replace("no_netflix_tab", "no_youtube_tab")
 YT_FULLSCREEN_APPLESCRIPT = FULLSCREEN_APPLESCRIPT.replace("netflix.com/watch", "://www.youtube.com/watch") \
@@ -886,7 +908,7 @@ def yt_volume(vol):
 
 
 def yt_fullscreen():
-    result, err = osascript(YT_FULLSCREEN_APPLESCRIPT, FS_STATE_JS, FS_EXIT_JS)
+    result, err = osascript(YT_FULLSCREEN_APPLESCRIPT, FS_STATE_JS, FS_EXIT_JS, YT_FS_ENTER_JS)
     if err:
         return err
     if result in ("fs_on", "fs_off"):
