@@ -15,6 +15,9 @@ python3 server.py
 ## 사전 설정 (한 번만)
 
 1. Chrome 메뉴 **보기 → 개발자 → "Apple Events의 자바스크립트 허용"** (영문 Chrome: View → Developer → Allow JavaScript from Apple Events) 켜기
+   - 이 메뉴는 Chrome 창 안이 아니라 **화면 맨 위 Mac 메뉴 막대**에 있습니다.
+   - Chrome 창을 클릭해 맨 앞으로 가져오면(왼쪽 위 🍎 옆에 "Chrome" 표시) 메뉴 막대의 **보기**를 누릅니다.
+   - 목록 아래쪽 **개발자**에 마우스를 올리고, 하위 메뉴의 **"Apple Events의 자바스크립트 허용"**을 클릭해 체크(✓)합니다.
 2. 처음 버튼을 누를 때 macOS가 **"터미널이 Google Chrome을 제어하려고 합니다"** 라고 물으면 **허용**
    - 놓쳤다면: 시스템 설정 → 개인정보 보호 및 보안 → **자동화** → 터미널 아래 Google Chrome 켜기
 3. iPhone Safari에서 주소 접속 → **공유 → 홈 화면에 추가** (앱처럼 전체 화면으로 열림)
