@@ -111,53 +111,136 @@ PAGE = """<!DOCTYPE html>
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="넷플 리모컨">
-<meta name="theme-color" content="#000000">
+<meta name="theme-color" content="#141833">
 <title>넷플 리모컨</title>
 <style>
+  :root {
+    --night: #141833;      /* 불 끈 거실 */
+    --night-deep: #0a0d22;
+    --amber: #f5b841;      /* 백라이트 키 */
+    --amber-lit: #ffd677;
+    --amber-side: #a9711a; /* 키 옆면 */
+    --ink: #2b1d05;
+    --mist: #a9b0d6;
+    --rose: #f59a8b;
+    --travel: 12px;
+  }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  html, body { margin: 0; height: 100%; background: #000; color: #fff;
-    font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: radial-gradient(120% 80% at 50% 38%, #1d2246 0%, var(--night) 55%, var(--night-deep) 100%);
+    color: var(--mist);
+    font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif;
     touch-action: manipulation; -webkit-user-select: none; user-select: none;
-    -webkit-touch-callout: none; overflow: hidden; }
-  body { display: flex; flex-direction: column; padding:
-    calc(env(safe-area-inset-top) + 20px) 20px calc(env(safe-area-inset-bottom) + 20px); }
-  #skip { flex: 1; width: 100%; border: none; border-radius: 32px;
-    background: #e50914; color: #fff; font-size: 52px; font-weight: 800;
-    touch-action: manipulation; transition: transform .08s, background .08s; }
-  #skip:active { transform: scale(.97); background: #b20710; }
-  #skip:disabled { opacity: .6; }
-  #msg { height: 72px; display: flex; align-items: center; justify-content: center;
-    text-align: center; font-size: 20px; color: #bbb; padding-top: 12px; }
+    -webkit-touch-callout: none; overflow: hidden;
+    display: flex; flex-direction: column;
+    padding: calc(env(safe-area-inset-top) + 28px) 22px calc(env(safe-area-inset-bottom) + 18px);
+  }
+
+  /* 리모컨의 큰 고무 키 하나 */
+  #skip {
+    flex: 1; width: 100%; margin-bottom: var(--travel);
+    border: none; border-radius: 48px; cursor: pointer;
+    background: linear-gradient(180deg, var(--amber-lit) 0%, var(--amber) 38%, #eaa82c 100%);
+    color: var(--ink);
+    box-shadow:
+      0 var(--travel) 0 var(--amber-side),
+      0 calc(var(--travel) + 18px) 50px rgba(245, 184, 65, .22),
+      inset 0 2px 0 rgba(255, 255, 255, .55),
+      inset 0 -6px 18px rgba(169, 113, 26, .35);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4vh;
+    font: inherit; touch-action: manipulation;
+    transition: transform .07s ease-out, box-shadow .07s ease-out, filter .2s;
+  }
+  #skip.down {
+    transform: translateY(var(--travel));
+    box-shadow:
+      0 0 0 var(--amber-side),
+      0 6px 24px rgba(245, 184, 65, .18),
+      inset 0 2px 0 rgba(255, 255, 255, .4),
+      inset 0 -2px 10px rgba(169, 113, 26, .4);
+  }
+  #skip.busy { filter: saturate(.75) brightness(.92); }
+  #skip:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 6px; }
+
+  #glyph { width: min(42vw, 30vh); height: auto; overflow: visible; }
+  #glyph .arrows { transition: transform .32s cubic-bezier(.2, .8, .2, 1), opacity .32s; }
+  #skip.sent #glyph .arrows { transform: translateX(16px); }
+  #skip.miss #glyph .arrows { opacity: .35; }
+
+  #label {
+    font-size: clamp(44px, 14vw, 72px); font-weight: 800;
+    letter-spacing: -0.04em; line-height: 1;
+  }
+
+  #msg {
+    min-height: 64px; padding-top: 14px;
+    display: flex; align-items: center; justify-content: center; text-align: center;
+    font-size: 19px; font-weight: 600; line-height: 1.4; letter-spacing: -0.01em;
+    opacity: 0; transition: opacity .2s;
+  }
+  #msg.on { opacity: 1; }
+  #msg.ok { color: var(--amber-lit); }
+  #msg.err { color: var(--rose); font-size: 16px; font-weight: 500; }
+
+  @media (prefers-reduced-motion: reduce) {
+    #skip, #glyph .arrows, #msg { transition: none; }
+    #skip.sent #glyph .arrows { transform: none; }
+  }
 </style>
 </head>
 <body>
-<button id="skip">건너뛰기</button>
-<div id="msg"></div>
+<button id="skip" aria-describedby="msg">
+  <svg id="glyph" viewBox="0 0 120 80" aria-hidden="true">
+    <g class="arrows" fill="currentColor">
+      <path d="M6 8 Q6 2 11.5 5 L52 34.6 Q57 38 52 41.4 L11.5 75 Q6 78 6 72 Z"/>
+      <path d="M50 8 Q50 2 55.5 5 L96 34.6 Q101 38 96 41.4 L55.5 75 Q50 78 50 72 Z"/>
+      <rect x="102" y="4" width="12" height="72" rx="6"/>
+    </g>
+  </svg>
+  <span id="label">건너뛰기</span>
+</button>
+<div id="msg" role="status" aria-live="polite"></div>
 <script>
   var btn = document.getElementById("skip");
   var msg = document.getElementById("msg");
-  var timer = null;
+  var timer = null, glyphTimer = null, busy = false;
   var CLICKED = { intro: "인트로 넘김", recap: "이전 줄거리 넘김", next: "다음 화로 이동", skip: "건너뜀" };
   var REASON = { no_button: "넘길 버튼 없음", no_netflix_tab: "넷플릭스 탭 없음" };
 
-  function show(text, ms) {
+  function show(text, kind, ms) {
     msg.textContent = text;
+    msg.className = "on " + kind;
     clearTimeout(timer);
-    timer = setTimeout(function () { msg.textContent = ""; }, ms);
+    timer = setTimeout(function () { msg.className = kind; }, ms);
+  }
+  function flash(cls) {
+    btn.classList.remove("sent", "miss");
+    btn.classList.add(cls);
+    clearTimeout(glyphTimer);
+    glyphTimer = setTimeout(function () { btn.classList.remove(cls); }, 600);
   }
 
+  // iOS에서 :active가 불안정해서 눌림 상태를 직접 관리
+  btn.addEventListener("pointerdown", function () { btn.classList.add("down"); });
+  ["pointerup", "pointercancel", "pointerleave"].forEach(function (e) {
+    btn.addEventListener(e, function () { btn.classList.remove("down"); });
+  });
+
   btn.addEventListener("click", function () {
+    if (busy) return;
+    busy = true;
     if (navigator.vibrate) navigator.vibrate(30);
-    btn.disabled = true;
+    btn.classList.add("busy");
     fetch("/skip", { method: "POST" })
       .then(function (r) { return r.json(); })
       .then(function (d) {
-        if (d.ok) show(CLICKED[d.clicked] || d.clicked, 2000);
-        else if (REASON[d.reason]) show(REASON[d.reason], 2000);
-        else show(d.reason, 5000);   // 설정/권한 오류는 읽을 시간을 조금 더
+        if (d.ok) { flash("sent"); show(CLICKED[d.clicked] || d.clicked, "ok", 2000); }
+        else if (REASON[d.reason]) { flash("miss"); show(REASON[d.reason], "", 2000); }
+        else { flash("miss"); show(d.reason, "err", 5000); }  // 설정/권한 오류는 읽을 시간을 더
       })
-      .catch(function () { show("서버 연결 실패", 2000); })
-      .finally(function () { btn.disabled = false; });
+      .catch(function () { flash("miss"); show("Mac의 server.py가 꺼져 있거나 Wi-Fi가 다릅니다", "err", 5000); })
+      .finally(function () { busy = false; btn.classList.remove("busy"); });
   });
 </script>
 </body>
