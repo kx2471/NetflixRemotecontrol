@@ -74,9 +74,9 @@ def explain_error(stderr):
     if "-1743" in stderr or "Not authorized" in stderr or "권한" in stderr:
         return ("권한 없음: 시스템 설정 → 개인정보 보호 및 보안 → 자동화에서 "
                 "터미널의 'Google Chrome' 제어를 켜세요")
-    if "JavaScript" in stderr:
+    if "JavaScript" in stderr or "자바스크립트" in stderr:
         return ("Chrome 설정 꺼짐: Chrome 메뉴 보기 → 개발자 → "
-                "'Apple 이벤트의 JavaScript 허용'을 켜세요")
+                "'Apple Events의 자바스크립트 허용'을 켜세요")
     return "AppleScript 오류: " + (stderr.strip() or "알 수 없음")
 
 
