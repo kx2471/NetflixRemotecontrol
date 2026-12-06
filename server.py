@@ -961,37 +961,51 @@ HOME_PAGE = """<!DOCTYPE html>
   .choice strong { font-size: clamp(38px, 11vw, 56px); font-weight: 800; letter-spacing: -0.04em; line-height: 1.05; }
   .choice span { font-size: 17px; font-weight: 600; }
 
-  .netflix {
-    background: linear-gradient(180deg, var(--amber-lit) 0%, var(--amber) 38%, #eaa82c 100%);
-    color: var(--ink);
-    box-shadow:
-      0 var(--travel) 0 var(--amber-side),
-      0 calc(var(--travel) + 18px) 50px rgba(245, 184, 65, .2),
-      inset 0 2px 0 rgba(255, 255, 255, .55);
-  }
-  .netflix span { color: rgba(43, 29, 5, .72); }
-  .netflix.down { transform: translateY(var(--travel));
-    box-shadow: 0 0 0 var(--amber-side), inset 0 2px 0 rgba(255, 255, 255, .4); }
-  .netflix:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 6px; }
+  /* 로고 (각 회사 공식 서버의 공식 로고 파일). 못 불러오면 글자 이름을 대신 보여줌 */
+  .choice:has(.logo) { justify-content: center; align-items: center; text-align: center; gap: 12px; }
+  .logo { display: block; height: clamp(44px, 13vw, 64px); width: auto; max-width: 80%; }
+  .choice strong { display: none; }
+  .choice.no-logo strong { display: block; }
+  .choice.no-logo .logo { display: none; }
 
-  .youtube {
-    background: linear-gradient(180deg, #343c7a 0%, #252b5c 100%); color: #fff;
-    box-shadow: 0 var(--travel) 0 #0e1230, inset 0 2px 0 rgba(255, 255, 255, .14);
+  /* 넷플릭스: 로고 규정대로 검은 바탕 */
+  .netflix {
+    background: linear-gradient(180deg, #1c1c1c 0%, #000 55%);
+    color: #fff;
+    box-shadow:
+      0 var(--travel) 0 #3a0a0d,
+      0 calc(var(--travel) + 18px) 50px rgba(229, 9, 20, .18),
+      inset 0 2px 0 rgba(255, 255, 255, .12);
   }
-  .youtube span { color: var(--mist); }
-  .youtube.down { transform: translateY(var(--travel)); box-shadow: 0 0 0 #0e1230; }
-  .youtube:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 6px; }
+  .netflix span { color: #b3b3b3; }
+  .netflix.down { transform: translateY(var(--travel));
+    box-shadow: 0 0 0 #3a0a0d, inset 0 2px 0 rgba(255, 255, 255, .1); }
+
+  /* 유튜브: 유튜브 다크 화면 색 */
+  .youtube {
+    background: linear-gradient(180deg, #2a2a2a 0%, #0f0f0f 55%);
+    color: #fff;
+    box-shadow:
+      0 var(--travel) 0 #000,
+      0 calc(var(--travel) + 18px) 50px rgba(255, 0, 0, .12),
+      inset 0 2px 0 rgba(255, 255, 255, .12);
+  }
+  .youtube span { color: #aaa; }
+  .youtube.down { transform: translateY(var(--travel)); box-shadow: 0 0 0 #000; }
+  .choice:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 6px; }
 
   @media (prefers-reduced-motion: reduce) { .choice { transition: none; } }
 </style>
 </head>
 <body>
 <h1>무엇을 조작할까요?</h1>
-<a class="choice netflix" href="/netflix">
+<a class="choice netflix" href="/netflix" aria-label="넷플릭스">
+  <img class="logo" src="https://upload.wikimedia.org/wikipedia/commons/0/08/Netflix_2015_logo.svg" alt="" onerror="this.parentNode.classList.add('no-logo')">
   <strong>넷플릭스</strong>
   <span>Mac Chrome에서 재생 중</span>
 </a>
-<a class="choice youtube" href="/youtube">
+<a class="choice youtube" href="/youtube" aria-label="유튜브">
+  <img class="logo" src="https://www.gstatic.com/youtube/img/branding/youtubelogo/svg/youtubelogo_dark.svg" alt="" onerror="this.parentNode.classList.add('no-logo')">
   <strong>유튜브</strong>
   <span>추천 영상 고르고 조작하기</span>
 </a>
