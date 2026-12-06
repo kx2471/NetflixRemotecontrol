@@ -18,7 +18,7 @@ PORT = 8000  # 기본 포트. 실행할 때 `python3 server.py 9000` 처럼 바�
 # 넷플릭스가 버튼 선택자를 바꾸면 SKIP_JS의 SELECTORS / *_WORDS 와 NEXT_JS의 선택자를 고치면 됨.
 # ---------------------------------------------------------------------------
 
-# 공통 도우미: 넷플릭스 내부 플레이어 API, 에피소드 목록
+# 공통 도우미: 넷플릭스 내부 플레이어 API, 에피소드 목록 (in_page()로 페이지 안에서 실행됨)
 HELPERS = r"""
 function nfPlayer() {
   try {
@@ -28,12 +28,16 @@ function nfPlayer() {
   } catch (e) { return null; }
 }
 function nfVideo() { return document.querySelector("video"); }
+function nfShow() {
+  var st = netflix.appContext.state.playerApp.getState();
+  var cur = String(location.pathname.split("/")[2] || "");
+  var md = st.videoPlayer.videoMetadata[cur];
+  var m = md._metadataObject || md._metadata || (md.getMetadata && md.getMetadata()._metadata);
+  return { video: m.video, cur: cur };
+}
 function nfEpisodes() {
   try {
-    var st = netflix.appContext.state.playerApp.getState();
-    var cur = String(location.pathname.split("/")[2] || "");
-    var md = st.videoPlayer.videoMetadata[cur];
-    var v = (md._metadata || md.getMetadata()._metadata).video;
+    var sh = nfShow(), v = sh.video, cur = sh.cur;
     var eps = [];
     v.seasons.forEach(function (s) {
       s.episodes.forEach(function (e) { eps.push(String(e.id || e.episodeId)); });
@@ -90,7 +94,7 @@ SKIP_JS = r"""
 })();
 """
 
-PLAY_JS = HELPERS + r"""
+PLAY_JS = r"""
 (function () {
   var p = nfPlayer(); if (p) { p.play(); return "play"; }
   var v = nfVideo(); if (v) { v.play(); return "play"; }
@@ -98,7 +102,7 @@ PLAY_JS = HELPERS + r"""
 })();
 """
 
-PAUSE_JS = HELPERS + r"""
+PAUSE_JS = r"""
 (function () {
   var p = nfPlayer(); if (p) { p.pause(); return "pause"; }
   var v = nfVideo(); if (v) { v.pause(); return "pause"; }
@@ -107,7 +111,7 @@ PAUSE_JS = HELPERS + r"""
 """
 
 # 넷플릭스는 video.currentTime을 직접 바꾸면 오류가 나서 내부 API(ms 단위)로 이동
-BACK10_JS = HELPERS + r"""
+BACK10_JS = r"""
 (function () {
   var p = nfPlayer();
   if (p) { p.seek(Math.max(0, p.getCurrentTime() - 10000)); return "back10"; }
@@ -116,7 +120,7 @@ BACK10_JS = HELPERS + r"""
 })();
 """
 
-FWD10_JS = HELPERS + r"""
+FWD10_JS = r"""
 (function () {
   var p = nfPlayer();
   if (p) {
@@ -128,7 +132,7 @@ FWD10_JS = HELPERS + r"""
 })();
 """
 
-NEXT_JS = HELPERS + r"""
+NEXT_JS = r"""
 (function () {
   var b = document.querySelector('[data-uia="next-episode-seamless-button"]') ||
           document.querySelector('[data-uia="control-next"]');
@@ -139,7 +143,7 @@ NEXT_JS = HELPERS + r"""
 """
 
 # 넷플릭스 웹엔 '이전 화' 버튼이 없어서 에피소드 목록에서 바로 앞 화로 이동
-PREV_JS = HELPERS + r"""
+PREV_JS = r"""
 (function () {
   if (nfGoEpisode(-1)) return "prev";
   return "no_prev";
@@ -147,13 +151,10 @@ PREV_JS = HELPERS + r"""
 """
 
 # 에피소드 목록을 JSON 문자열로 반환 (영화이거나 목록을 못 읽으면 "no_episodes")
-EPISODES_JS = HELPERS + r"""
+EPISODES_JS = r"""
 (function () {
   try {
-    var st = netflix.appContext.state.playerApp.getState();
-    var cur = String(location.pathname.split("/")[2] || "");
-    var md = st.videoPlayer.videoMetadata[cur];
-    var v = (md._metadata || md.getMetadata()._metadata).video;
+    var sh = nfShow(), v = sh.video, cur = sh.cur;
     if (!v.seasons || !v.seasons.length) return "no_episodes";
     var now = String(v.currentEpisode || cur);
     return JSON.stringify({
@@ -171,6 +172,26 @@ EPISODES_JS = HELPERS + r"""
   } catch (e) { return "no_episodes"; }
 })();
 """
+
+
+
+def in_page(code):
+    """AppleScript의 JS는 페이지와 분리된 공간에서 돌아서 넷플릭스 내부 객체(netflix)가 안 보인다.
+    그래서 <script>를 페이지에 넣어 실행하고, 결과는 <html data-nfr="...">로 받아온다.
+    code는 위에 정의된 고정 문자열만 들어온다(요청 값 아님)."""
+    expr = code.strip().rstrip(";")
+    main = ("(function(){var r;try{r=" + expr + ";}catch(e){r='error:'+e;}"
+            "document.documentElement.setAttribute('data-nfr',String(r));})();")
+    return ("(function(){var d=document.documentElement;d.removeAttribute('data-nfr');"
+            "var s=document.createElement('script');s.textContent=" + json.dumps(main) + ";"
+            "d.appendChild(s);s.remove();var r=d.getAttribute('data-nfr');"
+            "d.removeAttribute('data-nfr');return r===null?'blocked':r;})();")
+
+
+# 넷플릭스 내부 API가 필요한 것들은 페이지 안에서 실행
+PLAY_JS, PAUSE_JS, BACK10_JS, FWD10_JS, NEXT_JS, PREV_JS, EPISODES_JS = (
+    in_page("(function(){" + HELPERS + "return " + js.strip().rstrip(";") + ";})()") for js in
+    (PLAY_JS, PAUSE_JS, BACK10_JS, FWD10_JS, NEXT_JS, PREV_JS, EPISODES_JS))
 
 # 경로 → (실행할 JS, 성공으로 볼 결과값들)
 ACTIONS = {
