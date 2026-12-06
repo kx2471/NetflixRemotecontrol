@@ -289,7 +289,98 @@ def goto_episode(epid):
     return {"ok": False, "reason": result}
 
 
-PAGE = """<!DOCTYPE html>
+# 첫 화면: 리모컨 고르기 (유튜브는 아직 꺼둠)
+HOME_PAGE = """<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="리모컨">
+<meta name="theme-color" content="#141833">
+<title>리모컨</title>
+<style>
+  :root {
+    --night: #141833;
+    --night-deep: #0a0d22;
+    --amber: #f5b841;
+    --amber-lit: #ffd677;
+    --amber-side: #a9711a;
+    --ink: #2b1d05;
+    --mist: #a9b0d6;
+    --travel: 12px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: radial-gradient(120% 80% at 50% 38%, #1d2246 0%, var(--night) 55%, var(--night-deep) 100%);
+    color: var(--mist);
+    font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif;
+    touch-action: manipulation; -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none; overflow: hidden;
+    display: flex; flex-direction: column; gap: 22px;
+    padding: calc(env(safe-area-inset-top) + 28px) 22px calc(env(safe-area-inset-bottom) + 30px);
+  }
+  h1 { margin: 0 4px; font-size: 26px; font-weight: 800; letter-spacing: -0.03em; color: #fff; }
+
+  .choice {
+    flex: 1; display: flex; flex-direction: column; justify-content: flex-end; gap: 6px;
+    padding: 26px 28px; border-radius: 40px; text-decoration: none;
+    margin-bottom: var(--travel);
+    transition: transform .07s ease-out, box-shadow .07s ease-out;
+  }
+  .choice strong { font-size: clamp(38px, 11vw, 56px); font-weight: 800; letter-spacing: -0.04em; line-height: 1.05; }
+  .choice span { font-size: 17px; font-weight: 600; }
+
+  .netflix {
+    background: linear-gradient(180deg, var(--amber-lit) 0%, var(--amber) 38%, #eaa82c 100%);
+    color: var(--ink);
+    box-shadow:
+      0 var(--travel) 0 var(--amber-side),
+      0 calc(var(--travel) + 18px) 50px rgba(245, 184, 65, .2),
+      inset 0 2px 0 rgba(255, 255, 255, .55);
+  }
+  .netflix span { color: rgba(43, 29, 5, .72); }
+  .netflix.down { transform: translateY(var(--travel));
+    box-shadow: 0 0 0 var(--amber-side), inset 0 2px 0 rgba(255, 255, 255, .4); }
+  .netflix:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 6px; }
+
+  /* 아직 동작이 정해지지 않은 키: 눌리지 않게 꺼둠 */
+  .youtube {
+    background: #1b2047; color: #59608c;
+    box-shadow: 0 var(--travel) 0 #0e1230;
+    border: 2px dashed #2f3670;
+    cursor: not-allowed;
+  }
+
+  @media (prefers-reduced-motion: reduce) { .choice { transition: none; } }
+</style>
+</head>
+<body>
+<h1>무엇을 조작할까요?</h1>
+<a class="choice netflix" href="/netflix">
+  <strong>넷플릭스</strong>
+  <span>Mac Chrome에서 재생 중</span>
+</a>
+<div class="choice youtube" aria-disabled="true">
+  <strong>유튜브</strong>
+  <span>준비 중</span>
+</div>
+<script>
+  var n = document.querySelector(".netflix");
+  n.addEventListener("pointerdown", function () { n.classList.add("down"); });
+  ["pointerup", "pointercancel", "pointerleave"].forEach(function (e) {
+    n.addEventListener(e, function () { n.classList.remove("down"); });
+  });
+</script>
+</body>
+</html>
+"""
+
+# 넷플릭스 리모컨 화면
+NETFLIX_PAGE = """<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="utf-8">
@@ -321,8 +412,13 @@ PAGE = """<!DOCTYPE html>
     touch-action: manipulation; -webkit-user-select: none; user-select: none;
     -webkit-touch-callout: none; overflow: hidden;
     display: flex; flex-direction: column;
-    padding: calc(env(safe-area-inset-top) + 28px) 22px calc(env(safe-area-inset-bottom) + 18px);
+    padding: calc(env(safe-area-inset-top) + 8px) 22px calc(env(safe-area-inset-bottom) + 18px);
   }
+
+  #back { align-self: flex-start; min-height: 44px; display: flex; align-items: center;
+    padding: 0 4px; margin-bottom: 8px; color: var(--mist); font-size: 16px; font-weight: 600;
+    text-decoration: none; }
+  #back:focus-visible { outline: 3px solid var(--amber-lit); outline-offset: 2px; border-radius: 8px; }
 
   /* 리모컨의 큰 고무 키 하나 */
   #skip {
@@ -423,6 +519,7 @@ PAGE = """<!DOCTYPE html>
 </style>
 </head>
 <body>
+<a id="back" href="/">‹ 처음으로</a>
 <button id="skip" data-action="skip" aria-describedby="msg">
   <svg id="glyph" viewBox="0 0 120 80" aria-hidden="true">
     <g class="arrows" fill="currentColor">
@@ -603,8 +700,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        if self.path == "/":
-            self._send(200, "text/html; charset=utf-8", PAGE)
+        pages = {"/": HOME_PAGE, "/netflix": NETFLIX_PAGE}
+        if self.path in pages:
+            self._send(200, "text/html; charset=utf-8", pages[self.path])
         else:
             self._send(404, "text/plain; charset=utf-8", "not found")
 
